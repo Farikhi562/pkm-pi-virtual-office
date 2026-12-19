@@ -1,0 +1,16 @@
+node_modules/
+.next/
+.env
+.env.local
+storage/uploads/*
+!storage/uploads/.gitkeep
+*.log
+coverage/
+tsconfig.tsbuildinfo
+next-env.d.ts
+logs/*.log
+backups/*
+!backups/.gitkeep
+.dbmode-*
+.vercel
+.env*.local
