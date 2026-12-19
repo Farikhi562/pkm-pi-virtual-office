@@ -68,6 +68,7 @@ export const agentJobs = pgTable('agent_jobs', {
   result: text(),
   error: text(),
   taskId: integer(),
+  payload: jsonb(),
   attempts: integer().notNull().default(0),
   createdAt: now(),
   startedAt: timestamp({ withTimezone: true }),
@@ -130,6 +131,7 @@ export const tasks = pgTable('tasks', {
   blocker: text(),
   dueDate: date({ mode: 'string' }),
   sectionId: integer(),
+  milestoneId: integer(),
   dependsOn: jsonb().$type<number[]>().notNull().default([]),
   createdBy: text().notNull(),
   createdAt: now(),
@@ -338,3 +340,87 @@ export const commandHistory = pgTable('command_history', {
   createdAt: now(),
 });
 
+
+// ---------------- Project Intelligence ----------------
+export const milestones = pgTable('milestones', {
+  id: serial().primaryKey(),
+  title: text().notNull(),
+  description: text().notNull().default(''),
+  dueDate: date({ mode: 'string' }).notNull(),
+  status: text().notNull().default('planned'),    // planned in_progress done
+  createdBy: text(),
+  createdAt: now(),
+});
+
+export const recommendations = pgTable('recommendations', {
+  id: serial().primaryKey(),
+  memberId: text().notNull(),                     // who it is for
+  title: text().notNull(),
+  reason: text().notNull(),
+  priority: text().notNull().default('medium'),
+  milestoneId: integer(),
+  relatedTaskIds: jsonb().$type<number[]>().notNull().default([]),
+  dependency: text().notNull().default(''),
+  suggestedOwner: text(),
+  evidence: jsonb().$type<string[]>().notNull().default([]),   // record references, e.g. "TASK-003", "EV-002", "1.3"
+  source: text().notNull().default('rules'),      // rules | ai
+  ruleKey: text(),                                // de-duplication key for rule-based items
+  status: text().notNull().default('proposed'),   // proposed accepted rejected converted
+  taskId: integer(),
+  jobId: integer(),
+  decidedBy: text(),
+  decidedAt: timestamp({ withTimezone: true }),
+  createdAt: now(),
+}, (t) => [index('recommendations_member_idx').on(t.memberId, t.status)]);
+
+export const briefings = pgTable('briefings', {
+  id: serial().primaryKey(),
+  memberId: text().notNull(),
+  day: date({ mode: 'string' }).notNull(),
+  facts: jsonb().notNull(),                       // deterministic snapshot used for the briefing
+  aiSummary: text(),
+  jobId: integer(),
+  createdAt: now(),
+});
+
+// ---------------- Evidence Vault ----------------
+export const evidence = pgTable('evidence', {
+  id: serial().primaryKey(),
+  title: text().notNull(),
+  category: text().notNull(),
+  source: text().notNull().default(''),
+  collectedAt: date({ mode: 'string' }),
+  responsibleMemberId: text(),
+  status: text().notNull().default('uploaded'),   // uploaded processing extracted awaiting_review verified rejected archived
+  division: text().notNull().default('LEAD'),
+  taskId: integer(),
+  notes: text().notNull().default(''),
+  content: text().notNull().default(''),          // typed notes / transcript
+  documentId: integer(),                          // uploaded file (documents table)
+  segments: jsonb().$type<{ ref: string; text: string }[]>().notNull().default([]),
+  extraction: jsonb().$type<{ facts: { text: string; refs: string[]; valid: boolean }[]; missing: string[]; summary: string; suggestedSections?: string[]; provider?: string; model?: string } | null>(),
+  extractionStatus: text().notNull().default('none'),  // none queued done failed
+  extractionJobId: integer(),
+  createdBy: text(),
+  createdAt: now(),
+  updatedAt: now(),
+}, (t) => [index('evidence_status_idx').on(t.status)]);
+
+export const evidenceLinks = pgTable('evidence_links', {
+  id: serial().primaryKey(),
+  evidenceId: integer().notNull().references(() => evidence.id, { onDelete: 'cascade' }),
+  sectionId: integer().notNull().references(() => proposalSections.id, { onDelete: 'cascade' }),
+  linkedBy: text(),
+  createdAt: now(),
+}, (t) => [index('evidence_links_section_idx').on(t.sectionId)]);
+
+export const evidenceEvents = pgTable('evidence_events', {
+  id: serial().primaryKey(),
+  evidenceId: integer().notNull().references(() => evidence.id, { onDelete: 'cascade' }),
+  actor: text().notNull(),
+  action: text().notNull(),
+  fromStatus: text(),
+  toStatus: text(),
+  note: text().notNull().default(''),
+  createdAt: now(),
+});

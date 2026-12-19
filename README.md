@@ -6,7 +6,7 @@ You walk into an interactive 3D office, give work to AI agents from a terminal o
 - **3D office** (React Three Fiber): reception, five offices, meeting room, coffee corner, lounge, collaboration area and a live monitoring wall.
 - **Five AI employees** — Nara (Product), Raka (Operations & Partnership), Sena (Finance), Bima (Technical), Lumi (Project Coordinator). They walk to their desk, sit and type only when a real job is running; they gather in the meeting room for real scheduled meetings; they show ⏳ when waiting for approval and ⚠ when blocked.
 - **Free LLMs only** — Ollama (local) first, then optional Gemini free tier, Groq free plan and verified-$0 OpenRouter models. Paid or unknown models are refused. If every provider is unavailable, jobs wait — no fake output.
-- **Command Center** — 52 real commands (`/task create`, `/agent delegate`, `/finance budget`, …) with autocomplete, history, permissions and confirmation for sensitive changes.
+- **Command Center** — 57 real commands (`/task create`, `/agent delegate`, `/finance budget`, …) with autocomplete, history, permissions and confirmation for sensitive changes.
 - **Project management** — tasks, PKM-PI proposal tracker (22 sections, version history), finance (RAB, ledger, evidence uploads, 2026 budget rules), partners, operations & meetings, social media calendar with approval, technical backlog, dashboard, approvals, audit log.
 
 > Bahasa Indonesia — ringkas: jalankan `setup-windows.bat` sekali, lalu `start-windows.bat`. Buka http://localhost:3000, buat akun admin (Fauzan), pasang Ollama + `ollama pull llama3.2:3b`, lalu undang anggota dari halaman **Team**. Semua AI gratis; tidak ada API berbayar.
@@ -167,7 +167,7 @@ src/app/api           commands, SSE events, office snapshot, agent panel, approv
 src/components/office 3D scene, characters, agent panel
 src/lib/llm           provider adapters, free-only policy, fallback manager, health checks
 src/lib/agents        orchestrator (queue/worker), context builder, actions & approvals
-src/lib/commands      parser + 52 commands
+src/lib/commands      parser + 57 commands
 src/lib/finance       deterministic budget maths & rule checks
 src/lib/office        floor plan, walking graph, character state machine (pure, tested)
 src/db                Drizzle schema; drizzle/ holds SQL migrations

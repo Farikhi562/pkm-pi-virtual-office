@@ -12,6 +12,9 @@ import { anyProviderReady } from '@/lib/llm/health';
 import { rupiah, taskCode, parseCode, jobCode, todayISO } from '@/lib/util';
 import { CATEGORY_LABEL } from '@/lib/finance/calc';
 import { logActivity } from '@/lib/audit';
+import * as intel from '@/lib/intel/service';
+import { coverage, listEvidence } from '@/lib/evidence/service';
+import { categoryLabel, evCode } from '@/lib/evidence/constants';
 
 export interface CommandResult {
   ok: boolean;
@@ -342,6 +345,32 @@ export const COMMANDS: CommandSpec[] = [
     return ok(`ISS-${x.id} → ${x.status} · ${x.priority}`);
   } },
 
+
+  // ---------- project intelligence & evidence ----------
+  { path: ['intel', 'risks'], summary: 'Deadline risk levels (rule-based)', usage: '/intel risks', run: async () => {
+    const s = await intel.intelSnapshot();
+    const rows = s.risks.filter((r) => r.level !== 'none').sort((a, b) => ['critical', 'high', 'moderate', 'low'].indexOf(a.level) - ['critical', 'high', 'moderate', 'low'].indexOf(b.level));
+    return ok(`critical ${s.counts.critical} · high ${s.counts.high} · moderate ${s.counts.moderate} · low ${s.counts.low}${s.chain.length ? `\nCritical chain: ${s.chain.map(taskCode).join(' → ')}` : ''}`, { table: { columns: ['Task', 'Risk', 'Why'], rows: rows.map((r) => [taskCode(r.taskId), r.level, r.reasons.join('; ').slice(0, 110)]) } });
+  } },
+  { path: ['intel', 'briefing'], summary: 'Daily briefing from project records', usage: '/intel briefing [member] [--ai]', run: async (c) => {
+    const m = c.args[0] ? (await core.resolveMember(c.args[0])).id : c.actor.id;
+    const b = await intel.createBriefing(actorOf(c.actor), m, c.flags.ai === true);
+    return ok(intel.renderBriefing(b.facts) + (b.jobId ? `\n\nAI narrative queued: ${jobCode(b.jobId)} (Lumi).` : ''), { focusAgent: b.jobId ? 'coordinator' : undefined });
+  } },
+  { path: ['intel', 'next'], summary: 'What should we do next? (top 3, rule-based)', usage: '/intel next [member]', run: async (c) => {
+    const m = c.args[0] ? (await core.resolveMember(c.args[0])).id : c.actor.id;
+    if (m !== c.actor.id && c.actor.role !== 'ADMIN') throw new ForbiddenError('Only the team leader can view others.');
+    const recs = await intel.generateNextActions(m);
+    return ok(recs.length ? recs.map((r, i) => `${i + 1}. [${r.priority}] ${r.title}\n   ${r.reason}\n   evidence: ${r.evidence.join(', ')}`).join('\n') + '\n\nAccept, edit or convert them in Project Intelligence.' : 'Nothing needs action right now.');
+  } },
+  { path: ['evidence', 'list'], summary: 'Evidence Vault items', usage: '/evidence list [--status verified]', run: async (c) => {
+    const rows = await listEvidence({ status: str(c.flags.status) });
+    return ok(rows.length ? `${rows.length} item(s)` : 'No evidence yet.', { table: { columns: ['ID', 'Title', 'Category', 'Status', 'Collected'], rows: rows.map((e) => [evCode(e.id), e.title.slice(0, 50), categoryLabel(e.category), e.status, e.collectedAt ?? '—']) } });
+  } },
+  { path: ['evidence', 'coverage'], summary: 'Which proposal sections have verified evidence', usage: '/evidence coverage', run: async () => {
+    const cov = await coverage();
+    return ok(`${cov.filter((x) => x.state === 'supported').length}/${cov.length} sections supported by verified evidence`, { table: { columns: ['Section', 'Evidence', 'Verified', 'Missing categories'], rows: cov.map((x) => [x.code, x.state, x.verified, x.missingCategories.map(categoryLabel).join(', ') || '—']) } });
+  } },
   // ---------- providers ----------
   { path: ['provider', 'status'], summary: 'Free LLM provider status', usage: '/provider status', run: async () => {
     const list = await dbProviderStore.list(); const ready = await anyProviderReady();

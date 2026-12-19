@@ -1,6 +1,6 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  serverExternalPackages: ['pg'],
+  serverExternalPackages: ['pg', 'unpdf', 'mammoth'],
   experimental: { serverActions: { bodySizeLimit: '6mb' } },
   poweredByHeader: false,
 };

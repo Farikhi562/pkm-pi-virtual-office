@@ -7,7 +7,11 @@ export function parseCode(code: string, prefix: string): number | null {
   return m ? Number(m[1]) : null;
 }
 export const rupiah = (n: number) => 'Rp' + Math.round(n).toLocaleString('id-ID');
-export const todayISO = () => new Date().toISOString().slice(0, 10);
+/** Today's date in the team's time zone (Indonesia, WIB by default), so deadline risk does not shift a day early in the morning. */
+export const todayISO = (d = new Date()) => {
+  try { return new Intl.DateTimeFormat('en-CA', { timeZone: process.env.APP_TIMEZONE || 'Asia/Jakarta', year: 'numeric', month: '2-digit', day: '2-digit' }).format(d); }
+  catch { return d.toISOString().slice(0, 10); }
+};
 export function fmtDate(d: string | Date | null | undefined) {
   if (!d) return '—';
   const x = typeof d === 'string' ? new Date(d.length === 10 ? d + 'T00:00:00' : d) : d;

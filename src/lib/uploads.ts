@@ -5,11 +5,13 @@ import { db, schema } from '@/db';
 import { UserError } from './services/core';
 import { logActivity } from './audit';
 
-const ALLOWED: Record<string, string> = { 'application/pdf': 'pdf', 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp' };
+const DOCX = 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+const ALLOWED: Record<string, string> = { 'application/pdf': 'pdf', 'image/png': 'png', 'image/jpeg': 'jpg', 'image/webp': 'webp', [DOCX]: 'docx' };
 export const uploadDir = () => path.resolve(process.env.UPLOAD_DIR ?? './storage/uploads');
 const blobEnabled = () => !!process.env.BLOB_READ_WRITE_TOKEN;
 
-function sniff(buf: Buffer): string | null {
+function sniff(buf: Buffer, allowDocx = false): string | null {
+  if (allowDocx && buf[0] === 0x50 && buf[1] === 0x4b && buf.includes(Buffer.from('word/'))) return DOCX;
   if (buf.subarray(0, 4).toString() === '%PDF') return 'application/pdf';
   if (buf[0] === 0x89 && buf.subarray(1, 4).toString() === 'PNG') return 'image/png';
   if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
@@ -21,14 +23,14 @@ export function uploadsEnabled() { return blobEnabled() || !process.env.VERCEL; 
 
 /** Stores an uploaded file after checking size and real file type (by content, not by name).
  *  Vercel Blob (private store) when BLOB_READ_WRITE_TOKEN is set; local disk otherwise (not on Vercel: its disk is not persistent). */
-export async function saveUpload(file: File, meta: { title: string; division: string; by: string }) {
+export async function saveUpload(file: File, meta: { title: string; division: string; by: string }, opts: { allowDocx?: boolean } = {}) {
   const max = Number(process.env.MAX_UPLOAD_MB ?? 4) * 1024 * 1024;
   if (!file || file.size === 0) throw new UserError('Choose a file.');
   if (!uploadsEnabled()) throw new UserError('File uploads are not enabled on this deployment yet (Vercel Blob is not connected). Everything else works.');
   if (file.size > max) throw new UserError(`File is larger than ${process.env.MAX_UPLOAD_MB ?? 4} MB.`);
   const buf = Buffer.from(await file.arrayBuffer());
-  const mime = sniff(buf);
-  if (!mime) throw new UserError('Only PDF, PNG, JPEG or WEBP files are accepted.');
+  const mime = sniff(buf, opts.allowDocx);
+  if (!mime) throw new UserError(opts.allowDocx ? 'Only PDF, Word (.docx), PNG, JPEG or WEBP files are accepted.' : 'Only PDF, PNG, JPEG or WEBP files are accepted.');
   const storedName = `${randomUUID()}.${ALLOWED[mime]}`;
   if (blobEnabled()) {
     const { put } = await import('@vercel/blob');
@@ -49,4 +51,11 @@ export async function readUpload(storedName: string): Promise<Uint8Array | Reada
     return r?.stream ?? null;
   }
   return new Uint8Array(await readFile(path.join(uploadDir(), storedName)));
+}
+
+export async function readUploadBuffer(storedName: string): Promise<Uint8Array> {
+  const body = await readUpload(storedName);
+  if (!body) throw new UserError('File not found.');
+  if (body instanceof Uint8Array) return body;
+  return new Uint8Array(await new Response(body as ReadableStream).arrayBuffer());
 }

@@ -24,15 +24,18 @@ const roomCenter = (id: string): V2 => { const r = ROOMS.find((x) => x.id === id
 /** Workstation of each agent: desk position, chair (sitting spot, facing +z towards camera), standing spot. */
 export function workstation(agentId: string) {
   const [cx, cz] = roomCenter(agentId);
-  return { desk: [cx, cz + 0.6] as V2, chair: [cx, cz - 0.5] as V2, stand: [cx + 1.6, cz] as V2 };
+  // The agent sits behind the desk facing the door/camera (+z). To reach the chair it walks around the desk's right end.
+  return { desk: [cx, cz + 0.6] as V2, chair: [cx, cz - 0.55] as V2, stand: [cx + 1.9, cz + 0.2] as V2, approach: [[cx + 1.9, cz + 2.4], [cx + 1.9, cz - 0.9], [cx + 0.6, cz - 1.0]] as V2[] };
 }
 
+/** Central Project Wall (monitoring room, back wall) and the two standing spots in front of it. */
+export const PROJECT_WALL = { center: [0, -14.8] as V2, spots: { coordinator: [1.3, -11.6] as V2, product: [-1.3, -11.6] as V2, other: [0, -10.8] as V2 } };
+
 export const MEETING_TABLE: V2 = roomCenter('meeting');
-export const MEETING_SEATS: { p: V2; face: number }[] = [
-  { p: [MEETING_TABLE[0] - 2.6, MEETING_TABLE[1] - 1.1], face: 0 }, { p: [MEETING_TABLE[0], MEETING_TABLE[1] - 1.6], face: 0 },
-  { p: [MEETING_TABLE[0] + 2.6, MEETING_TABLE[1] - 1.1], face: 0 }, { p: [MEETING_TABLE[0] - 2.6, MEETING_TABLE[1] + 1.1], face: Math.PI },
-  { p: [MEETING_TABLE[0] + 2.6, MEETING_TABLE[1] + 1.1], face: Math.PI }, { p: [MEETING_TABLE[0], MEETING_TABLE[1] + 1.6], face: Math.PI },
-];
+export const MEETING_SEATS: { p: V2; face: number }[] = [-2.1, -0.7, 0.7, 2.1].flatMap((dx) => [
+  { p: [MEETING_TABLE[0] + dx, MEETING_TABLE[1] - 1.45] as V2, face: 0 },
+  { p: [MEETING_TABLE[0] + dx, MEETING_TABLE[1] + 1.45] as V2, face: Math.PI },
+]);
 export const COFFEE_SPOTS: V2[] = [[13, 9.6], [15, 9.6], [17, 9.6], [19, 9.6], [14, 12.6]];
 export const LOUNGE_SPOTS: { p: V2; face: number }[] = [
   { p: [-18, 9], face: 0 }, { p: [-16, 9], face: 0 }, { p: [-14, 9], face: 0 }, { p: [-18, 12.8], face: Math.PI }, { p: [-15, 12.8], face: Math.PI },

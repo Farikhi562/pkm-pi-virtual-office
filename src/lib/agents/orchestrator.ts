@@ -9,10 +9,11 @@ import { NoProviderAvailableError } from '@/lib/llm/types';
 import { buildContext } from './context';
 import { actionGuide, applyActions, extractActions } from './actions';
 import { jobCode } from '@/lib/util';
+import { isSpecial, planSpecial, specialFailed } from './special';
 import { isServerless } from '@/lib/runtime';
 import { sql, lt } from 'drizzle-orm';
 
-export type JobKind = 'ASK' | 'DELEGATE' | 'RESEARCH' | 'REPORT';
+export type JobKind = 'ASK' | 'DELEGATE' | 'RESEARCH' | 'REPORT' | 'BRIEFING' | 'NEXT_ACTIONS' | 'EVIDENCE_EXTRACT' | 'RESEARCH_EVIDENCE';
 type Job = typeof schema.agentJobs.$inferSelect;
 
 const ACTIVE = ['QUEUED', 'RUNNING', 'WAITING_PROVIDER'];
@@ -30,7 +31,7 @@ async function jobEvent(job: Pick<Job, 'id' | 'agentId'>, type: string, message:
   publish({ type: 'job', jobId: job.id, agentId: job.agentId, event: type, message, status });
 }
 
-export async function enqueueJob(input: { agentId: string; prompt: string; kind: JobKind; requestedBy: string | null; taskId?: number | null }) {
+export async function enqueueJob(input: { agentId: string; prompt: string; kind: JobKind; requestedBy: string | null; taskId?: number | null; payload?: unknown }) {
   const [agent] = await db.select().from(schema.agents).where(eq(schema.agents.id, input.agentId));
   if (!agent) throw new Error(`Unknown agent "${input.agentId}".`);
   const prompt = input.prompt.trim().slice(0, 4000);
@@ -38,7 +39,7 @@ export async function enqueueJob(input: { agentId: string; prompt: string; kind:
   // Avoid duplicate executions of the same request.
   const dup = await db.select().from(schema.agentJobs).where(and(eq(schema.agentJobs.agentId, input.agentId), eq(schema.agentJobs.prompt, prompt), inArray(schema.agentJobs.status, ACTIVE)));
   if (dup.length) return { job: dup[0], duplicate: true };
-  const [job] = await db.insert(schema.agentJobs).values({ agentId: input.agentId, prompt, kind: input.kind, requestedBy: input.requestedBy, taskId: input.taskId ?? null }).returning();
+  const [job] = await db.insert(schema.agentJobs).values({ agentId: input.agentId, prompt, kind: input.kind, requestedBy: input.requestedBy, taskId: input.taskId ?? null, payload: input.payload ?? null }).returning();
   await jobEvent(job, 'queued', `${jobCode(job.id)} queued: ${shortTitle(prompt)}`, 'QUEUED');
   await logActivity(input.requestedBy ? 'member' : 'system', input.requestedBy, `agent.${input.kind.toLowerCase()}`, `${agent.name} (${agent.id}) ← ${jobCode(job.id)} ${shortTitle(prompt)}`);
   kickWorker();
@@ -59,6 +60,7 @@ export async function cancelJob(jobId: number, by: string) {
   if (!job) throw new Error(`${jobCode(jobId)} not found.`);
   if (!['QUEUED', 'WAITING_PROVIDER', 'FAILED'].includes(job.status)) throw new Error(`${jobCode(jobId)} is ${job.status} and cannot be cancelled now.`);
   await db.update(schema.agentJobs).set({ status: 'CANCELLED', finishedAt: new Date() }).where(eq(schema.agentJobs.id, jobId));
+  await specialFailed(job, 'cancelled by ' + by).catch(() => {});
   await jobEvent(job, 'cancelled', `${jobCode(job.id)} cancelled by ${by}`, 'CANCELLED');
 }
 
@@ -84,11 +86,29 @@ export async function runJob(jobId: number) {
     return;
   }
 
-  const working = job.kind === 'RESEARCH' ? 'RESEARCHING' : 'WORKING';
+  const working = ['RESEARCH', 'EVIDENCE_EXTRACT', 'RESEARCH_EVIDENCE'].includes(job.kind) ? 'RESEARCHING' : 'WORKING';
   await setAgentStatus(agent.id, working, shortTitle(job.prompt), job.id);
   await jobEvent(job, 'started', `${agent.name} started ${jobCode(job.id)}`, 'RUNNING');
 
   try {
+    if (isSpecial(job.kind)) {
+      await jobEvent(job, 'context', 'Reading the records for this request');
+      const plan = await planSpecial(job);
+      await jobEvent(job, 'llm_request', 'Sending request to the free LLM provider');
+      const res = await generate({ system: plan.system, prompt: plan.prompt, maxTokens: plan.maxTokens }, {
+        store: dbProviderStore,
+        onFallback: (from, reason) => { void jobEvent(job, 'fallback', `${from} unavailable (${reason.slice(0, 120)}), trying next free provider`); },
+      });
+      await jobEvent(job, 'llm_response', `Answer received from ${res.provider} · ${res.model}`);
+      const result = await plan.post(res.text, { provider: res.provider, model: res.model });
+      await db.update(schema.agentJobs).set({ status: 'COMPLETED', result, provider: res.provider, model: res.model, finishedAt: new Date() }).where(eq(schema.agentJobs.id, job.id));
+      await jobEvent(job, 'completed', `${jobCode(job.id)} finished`, 'COMPLETED');
+      await logActivity('agent', agent.id, `agent.${job.kind.toLowerCase()}`, `${jobCode(job.id)} ${shortTitle(job.prompt)} (${res.provider}/${res.model})`);
+      if (job.requestedBy) await notify(job.requestedBy, `${agent.name} finished ${jobCode(job.id)}: ${shortTitle(job.prompt)}`, `/agents/${agent.id}`);
+      await setAgentStatus(agent.id, 'COMPLETED', shortTitle(job.prompt), job.id);
+      if (!isServerless()) setTimeout(() => { void settleCompleted(agent.id, job.id); }, 7000);
+      return;
+    }
     await jobEvent(job, 'context', 'Reading current project records');
     const context = await buildContext(agent.id);
     const lang = (process.env.AGENT_LANGUAGE ?? 'id') === 'en' ? 'Answer in English.' : 'Jawab dalam Bahasa Indonesia yang jelas dan ringkas.';
@@ -129,6 +149,7 @@ export async function runJob(jobId: number) {
       const msg = e?.message ?? String(e);
       await db.update(schema.agentJobs).set({ status: 'FAILED', error: msg, finishedAt: new Date() }).where(eq(schema.agentJobs.id, job.id));
       await jobEvent(job, 'failed', `${jobCode(job.id)} failed: ${msg}`, 'FAILED');
+      await specialFailed(job, msg).catch(() => {});
       await setAgentStatus(agent.id, 'BLOCKED', `Blocked: ${msg}`.slice(0, 280), job.id);
       await notify(await supportedMember(agent.id), `${agent.name} is blocked on ${jobCode(job.id)}: ${msg}`, `/agents/${agent.id}`);
       await logActivity('agent', agent.id, 'agent.blocked', `${jobCode(job.id)}: ${msg}`);

@@ -25,6 +25,11 @@ const server = http.createServer((req, res) => {
     if (req.url === '/api/tags') return res.end(JSON.stringify({ models: [{ name: 'test-model:1b' }] }));
     if (req.url === '/api/chat') {
       lastBody = JSON.parse(body);
+      const sys = lastBody.messages[0].content as string;
+      if (sys.includes('extract facts from one evidence document')) {
+        const label = /\[(EV-\d+ note ¶1)\]/.exec(lastBody.messages[1].content)?.[1];
+        return res.end(JSON.stringify({ message: { content: '```json\n' + JSON.stringify({ summary: 'Pemilik mencatat penjualan manual.', facts: [{ type: 'problem', text: 'Pencatatan penjualan masih manual di buku', refs: [label] }, { type: 'quantity', text: 'Omzet 50 juta per bulan', refs: ['EV-999 p.1 ¶1'] }], missing: ['Data omzet bulanan'], suggestedSections: ['1.3', '9.9'] }) + '\n```' } }));
+      }
       if (mode === '429') { res.statusCode = 429; res.setHeader('retry-after', '120'); return res.end(JSON.stringify({ error: 'too many requests' })); }
       return res.end(JSON.stringify({ message: { content: REPLY }, prompt_eval_count: 100, eval_count: 50 }));
     }
@@ -208,6 +213,68 @@ describe('serverless execution (Vercel)', () => {
     expect((await agent('finance')).status).toBe('IDLE');
     await M.orch.drainQueue(20_000);                               // runs against the test Ollama server
     expect((await M.db.db.select().from(schema.agentJobs).where(eq(schema.agentJobs.id, job.id)))[0].status).not.toBe('QUEUED');
+  });
+});
+
+describe('Evidence Vault + Project Intelligence (integrated workflow)', () => {
+  it('upload → AI extraction with validated citations → human verification → section supported → recommendation → task', async () => {
+    const ev = await import('@/lib/evidence/service');
+    const intel = await import('@/lib/intel/service');
+    const sp = await import('@/lib/agents/orchestrator');
+    const { db, schema } = M.db; const { eq } = M.drz;
+    await setOllama({ enabled: true, model: 'test-model:1b', baseUrl: mockUrl, rateLimitedUntil: null });
+    const chantika = await member('chantika');
+    const [s13] = await db.select().from(schema.proposalSections).where(eq(schema.proposalSections.code, '1.3'));
+    const e = await ev.createEvidence(chantika, { title: 'Wawancara pemilik', category: 'partner_interview', content: 'Pencatatan penjualan masih manual di buku.\n\nPemilik ingin laporan harian.', collectedAt: '2027-01-05' });
+    expect(e.segments.map((x: any) => x.ref)).toEqual(['note ¶1', 'note ¶2']);
+    await ev.linkSection(chantika, e.id, s13.id, true);
+    let cov = (await ev.coverage()).find((c: any) => c.code === '1.3')!;
+    expect(cov.state).toBe('pending');
+    // AI extraction through the normal job queue
+    const { job } = await sp.enqueueJob({ agentId: 'operations', kind: 'EVIDENCE_EXTRACT', requestedBy: 'chantika', prompt: 'Extract EV', payload: { evidenceId: e.id, prevStatus: 'uploaded' } });
+    await db.update(schema.evidence).set({ status: 'processing' }).where(eq(schema.evidence.id, e.id));
+    await sp.runJob(job.id);
+    const after = await ev.getEvidence(e.id);
+    expect(after.status).toBe('extracted');
+    expect((after.extraction as any).facts.map((f: any) => f.valid)).toEqual([true, false]);      // invented EV-999 citation is flagged
+    expect((after.extraction as any).suggestedSections).toEqual(['1.3']);                           // unknown section 9.9 dropped
+    // AI never verifies; a person does
+    await expect(ev.setEvidenceStatus(await member('fawwaz'), e.id, 'awaiting_review')).rejects.toThrow();
+    await ev.setEvidenceStatus(chantika, e.id, 'awaiting_review');
+    await expect(ev.setEvidenceStatus(chantika, e.id, 'rejected', '')).rejects.toThrow(/reason/);
+    await ev.setEvidenceStatus(chantika, e.id, 'verified', 'Checked against the recording');
+    cov = (await ev.coverage()).find((c: any) => c.code === '1.3')!;
+    expect(cov.state).toBe('supported');
+    const audit = await db.select().from(schema.evidenceEvents).where(eq(schema.evidenceEvents.evidenceId, e.id));
+    expect(audit.map((a: any) => a.action)).toEqual(expect.arrayContaining(['created', 'linked', 'ai_extracted', 'verified']));
+    // Project Intelligence now recommends drafting 1.3 (owner chantika), citing the verified evidence
+    const recs = await intel.generateNextActions('chantika');
+    const draft = recs.find((r: any) => r.key === 'draft:1.3')!;
+    expect(draft).toBeTruthy();
+    expect(draft.evidence).toContain(`EV-${String(e.id).padStart(3, '0')}`);
+    const [saved] = await db.select().from(schema.recommendations).where(eq(schema.recommendations.ruleKey, 'draft:1.3'));
+    // someone else cannot decide it; the leader can convert it into a task
+    await expect(intel.decideRecommendation(await member('dian'), saved.id, 'convert')).rejects.toThrow();
+    const t: any = await intel.decideRecommendation(await member('fauzan'), saved.id, 'convert', { dueDate: '2027-01-20' });
+    expect(t.title).toContain('1.3'); expect(t.ownerMemberId).toBe('chantika');
+    const [rec2] = await db.select().from(schema.recommendations).where(eq(schema.recommendations.id, saved.id));
+    expect(rec2.status).toBe('converted');
+  });
+
+  it('dependencies are leader-only and never circular; briefings use real records', async () => {
+    const intel = await import('@/lib/intel/service');
+    const core = await import('@/lib/services/core');
+    const a = await core.createTask(await member('fauzan'), { title: 'Interview partner', ownerMemberId: 'chantika', dueDate: '2027-01-08' });
+    const b = await core.createTask(await member('fauzan'), { title: 'Write section 1.3', ownerMemberId: 'chantika', dueDate: '2027-01-05' });
+    await expect(intel.setDependencies(await member('chantika'), b.id, [a.id])).rejects.toThrow(/team leader/);
+    await intel.setDependencies(await member('fauzan'), b.id, [a.id]);
+    await expect(intel.setDependencies(await member('fauzan'), a.id, [b.id])).rejects.toThrow(/circular/);
+    const snap = await intel.intelSnapshot('2027-01-04');
+    expect(snap.riskOf(b.id).reasons.join()).toContain(`TASK-${String(a.id).padStart(3, '0')}`);
+    const facts = await intel.briefingFacts('chantika');
+    expect(JSON.stringify(facts)).toContain('Write section 1.3');
+    const text = intel.renderBriefing(facts);
+    expect(text).toContain('Chantika');
   });
 });
 

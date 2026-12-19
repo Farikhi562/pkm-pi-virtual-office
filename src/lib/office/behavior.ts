@@ -2,26 +2,37 @@
  * Character state machine. Business statuses come only from the server (real agent state).
  * Idle activities are visual variety and never imply work is happening.
  */
-import { AGENT_ORDER, CHAT_PAIRS, COFFEE_SPOTS, COLLAB_SPOTS, LOUNGE_SPOTS, MEETING_SEATS, workstation, type V2 } from './layout';
+import { AGENT_ORDER, CHAT_PAIRS, COFFEE_SPOTS, COLLAB_SPOTS, LOUNGE_SPOTS, MEETING_SEATS, PROJECT_WALL, workstation, type V2 } from './layout';
 
 export type BusinessStatus = 'IDLE' | 'WORKING' | 'RESEARCHING' | 'MEETING' | 'WAITING_APPROVAL' | 'BLOCKED' | 'COMPLETED';
 export type Activity =
   | 'walk' | 'sit_work' | 'sit_research' | 'meet_sit' | 'wait' | 'blocked' | 'cheer'
-  | 'drink' | 'sit_relax' | 'stretch' | 'read' | 'chat' | 'stand';
+  | 'drink' | 'sit_relax' | 'stretch' | 'read' | 'chat' | 'stand' | 'phone' | 'think' | 'present';
 
-export interface Plan { target: V2; face: number; activity: Activity; duration: number | null; label: string }
+/** via: intermediate points walked in order after the corridor route (used to go around desks and tables). */
+export interface Plan { target: V2; face: number; activity: Activity; duration: number | null; label: string; via?: V2[] }
 
 export const SITTING: Activity[] = ['sit_work', 'sit_research', 'meet_sit', 'sit_relax'];
 
 const idx = (agentId: string) => Math.max(0, AGENT_ORDER.indexOf(agentId as any));
 
 /** Plan dictated by the real business status. Returns null for IDLE (the idle chooser decides). */
-export function planForStatus(agentId: string, status: BusinessStatus): Plan | null {
+export function planForStatus(agentId: string, status: BusinessStatus, jobKind?: string | null): Plan | null {
   const ws = workstation(agentId);
   switch (status) {
-    case 'WORKING': return { target: ws.chair, face: 0, activity: 'sit_work', duration: null, label: 'Working at desk' };
-    case 'RESEARCHING': return { target: ws.chair, face: 0, activity: 'sit_research', duration: null, label: 'Researching' };
-    case 'MEETING': { const s = MEETING_SEATS[idx(agentId) % MEETING_SEATS.length]; return { target: s.p, face: s.face, activity: 'meet_sit', duration: null, label: 'In a meeting' }; }
+    case 'WORKING':
+      // Briefings and priority reviews are done at the Central Project Wall (real job kinds from the queue).
+      if (jobKind === 'BRIEFING' || jobKind === 'NEXT_ACTIONS') {
+        const spot = (PROJECT_WALL.spots as Record<string, V2>)[agentId] ?? PROJECT_WALL.spots.other;
+        return { target: spot, face: Math.PI, activity: 'present', duration: null, label: jobKind === 'BRIEFING' ? 'Preparing the daily briefing at the project wall' : 'Reviewing priorities at the project wall' };
+      }
+      return { target: ws.chair, face: 0, activity: 'sit_work', duration: null, label: 'Working at desk', via: ws.approach };
+    case 'RESEARCHING': return { target: ws.chair, face: 0, activity: 'sit_research', duration: null, label: 'Researching', via: ws.approach };
+    case 'MEETING': {
+      const s = MEETING_SEATS[(idx(agentId) * 3) % MEETING_SEATS.length];
+      const out: V2 = [s.p[0], s.p[1] + (s.face === 0 ? -0.9 : 0.9)];
+      return { target: s.p, face: s.face, activity: 'meet_sit', duration: null, label: 'In a meeting', via: [out] };
+    }
     case 'WAITING_APPROVAL': return { target: ws.stand, face: 0, activity: 'wait', duration: null, label: 'Waiting for approval' };
     case 'BLOCKED': return { target: ws.stand, face: 0, activity: 'blocked', duration: null, label: 'Blocked' };
     case 'COMPLETED': return { target: ws.stand, face: 0, activity: 'cheer', duration: 3, label: 'Task completed' };
@@ -45,7 +56,8 @@ export function chooseIdle(agentId: string, rng: Rng, opts: { chatPartnerSlot?: 
     { target: LOUNGE_SPOTS[i % LOUNGE_SPOTS.length].p, face: LOUNGE_SPOTS[i % LOUNGE_SPOTS.length].face, activity: 'sit_relax', duration, label: 'Relaxing in the lounge' },
     { target: workstation(agentId).stand, face: 0, activity: 'stretch', duration: 6, label: 'Stretching' },
     { target: COLLAB_SPOTS[i % COLLAB_SPOTS.length], face: 0, activity: 'read', duration, label: 'Reading a document' },
-    { target: [workstation(agentId).stand[0] - 0.8, workstation(agentId).stand[1] + 1.2], face: 0, activity: 'stand', duration: 6, label: 'Around the desk' },
+    { target: [workstation(agentId).stand[0] - 0.4, workstation(agentId).stand[1] + 1.4], face: 0, activity: 'phone', duration, label: 'Checking phone' },
+    { target: COLLAB_SPOTS[(i + 2) % COLLAB_SPOTS.length], face: Math.PI / 2, activity: 'think', duration: 7, label: 'Thinking' },
   ];
   let pick = options[Math.floor(rng() * options.length)];
   if (pick.activity === opts.previous) pick = options[(options.indexOf(pick) + 1) % options.length];

@@ -55,6 +55,11 @@ Type commands in the Command Center (Office page). `Tab` completes, `↑/↓` br
 | `/tech backlog` | Technical backlog |
 | `/tech issue create --title "..." [--type bug] [--priority high] [--assignee Fawwaz]` | Create a technical issue |
 | `/tech issue update ISS-001 --status testing [--test "passed on Chrome"]` | Update a technical issue |
+| `/intel risks` | Deadline risk levels (rule-based) |
+| `/intel briefing [member] [--ai]` | Daily briefing from project records |
+| `/intel next [member]` | What should we do next? (top 3, rule-based) |
+| `/evidence list [--status verified]` | Evidence Vault items |
+| `/evidence coverage` | Which proposal sections have verified evidence |
 | `/provider status` | Free LLM provider status |
 
 Agent IDs: `product` (Nara), `operations` (Raka), `finance` (Sena), `technical` (Bima), `coordinator` (Lumi). Aliases: pm, ops, fin, tech, coord.
