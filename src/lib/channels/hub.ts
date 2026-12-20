@@ -170,7 +170,7 @@ export async function draftReply(conversationId: number) {
   const res = await generate({
     system: `You are Raka, the Operations agent of a PKM-PI student team (Universitas Gunadarma). Draft a short, polite reply in Indonesian to the external contact. Do not promise dates, prices, decisions or commitments that are not in the history; when the team must decide, say the team will confirm. No invented facts.`,
     prompt: `CONTACT: ${conv.contactName || conv.contactExternalId} via ${conv.channel}, topic ${conv.topic}\nKNOWN PARTNERS: ${partners.map((p) => `${p.name} (${p.status})`).join(', ') || 'none'}\nHISTORY:\n${history.map((m) => `${m.direction === 'in' ? 'THEM' : 'US'}: ${m.body}`).join('\n')}\n\nWrite only the reply text.`,
-    maxTokens: 400, light: true,
+    maxTokens: 400, light: true, honesty: false,
   }, { store: dbProviderStore });
   return recordMessage({ conversationId, direction: 'out', body: res.text.trim(), status: 'draft', author: 'agent:operations' });
 }

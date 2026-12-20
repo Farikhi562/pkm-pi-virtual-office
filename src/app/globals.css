@@ -15,3 +15,13 @@ html, body { background: #0f1220; color: #e7e9f3; }
 .tbl th { @apply border-b border-white/10 px-2 py-2 text-xs font-medium uppercase tracking-wide text-white/50; }
 .tbl td { @apply border-b border-white/5 px-2 py-2 align-top; }
 .prose-report { white-space: pre-wrap; line-height: 1.55; }
+
+/* Mobile layout safety: grid/flex children may shrink below their content width (long words, tables)
+   so nothing pushes the page wider than the screen; wide tables scroll inside their own box. */
+.grid > *, .card { min-width: 0; }
+.card { overflow-wrap: anywhere; }
+.card table { overflow-wrap: normal; }
+@media (max-width: 767px) {
+  .card { padding: 0.85rem; }
+  html, body { overflow-x: hidden; }
+}

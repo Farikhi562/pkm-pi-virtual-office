@@ -238,3 +238,24 @@ export async function markNotificationsRead() {
   await db.update(schema.notifications).set({ read: true }).where(eq(schema.notifications.memberId, me.id));
   revalidatePath('/notifications');
 }
+
+// ---------------- Internet search (free Tavily API) ----------------
+export async function webSearchSettingsAction(_: ActionState, fd: FormData) {
+  return run(async () => {
+    const me = await requireMember(); assertCan(me, 'provider.manage');
+    const { saveWebSettings, webSearch } = await import('@/lib/web/search');
+    const op = String(fd.get('op') ?? 'save');
+    if (op === 'test') {
+      const r = await webSearch('Program Kreativitas Mahasiswa PKM-PI', 3);
+      revalidatePath('/settings/providers');
+      if (!r.results.length) throw new core.UserError(`No results. ${r.note ?? ''}`);
+      return `Works via ${r.provider}: ${r.results.map((x) => x.title).slice(0, 2).join(' · ')}${r.note ? ` — ${r.note}` : ''}`;
+    }
+    const key = String(fd.get('tavilyKey') ?? '').trim();
+    const remove = fd.get('removeKey') === 'on';
+    await saveWebSettings({ enabled: fd.get('enabled') === 'on', ...(remove ? { tavilyKey: null } : key ? { tavilyKey: key } : {}) });
+    await logActivity('member', me.id, 'websearch.configure', `internet search ${fd.get('enabled') === 'on' ? 'on' : 'off'}${key ? ', Tavily key updated (value not logged)' : remove ? ', Tavily key removed' : ''}`);
+    revalidatePath('/settings/providers');
+    return 'Saved.';
+  });
+}

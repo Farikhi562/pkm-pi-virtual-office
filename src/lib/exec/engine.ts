@@ -137,6 +137,17 @@ export function playbook(agentId: string, instruction: string): { goal: string; 
       { id: 's8', tool: 'document.verify', input: { fromStep: 's7' }, why: 'Check the file' },
     ] };
   }
+  if (has(t, /internet|online|\bweb\b|google|browsing|searching|cari(kan)? (di|info|tahu)|berita|news|terbaru|terkini|harga pasar|tren\b/)) {
+    const q = instruction.replace(/\b(tolong|coba|please|cari(kan)?|di internet|di google|internet|online)\b/gi, ' ').replace(/\s+/g, ' ').trim().slice(0, 300);
+    return { goal: 'Internet research', steps: [
+      { id: 's1', tool: 'web.search', input: { query: q || instruction.slice(0, 300) }, why: 'Search the internet' },
+      { id: 's2', tool: 'web.read', input: { ref: 'WEB-1' }, why: 'Read the top result in full' },
+      { id: 's3', tool: 'knowledge.search', input: { query: q.slice(0, 200) || instruction.slice(0, 200) }, why: 'Check the official guideline / team documents too' },
+      { id: 's4', tool: 'document.write', input: { title: 'Hasil Riset Internet', brief: `Jawab permintaan ini: "${instruction.slice(0, 500)}". Pakai hasil internet [WEB-n] dan dokumen tim/panduan [KB-…]. Bedakan fakta dari sumber dan saran. Jika sumber tidak cukup atau saling bertentangan, katakan tidak yakin. Akhiri dengan daftar Sumber internet.`, use: ['s1', 's2', 's3'] }, why: 'Answer with citations' },
+      { id: 's5', tool: 'document.create', input: { fromStep: 's4', format: 'docx' }, why: 'Save' },
+      { id: 's6', tool: 'document.verify', input: { fromStep: 's5' }, why: 'Verify' },
+    ] };
+  }
   if (has(t, /panduan|guideline|pedoman|guide/) && has(t, /gap|kesenjangan|bandingkan|compare|review|tinjau|kekurangan|missing|periksa|cek|analis/)) {
     const topic = babM ? `BAB ${babM[1]}` : 'Sistematika Penulisan Isi Utama Proposal';
     const steps: PlanStep[] = [
@@ -204,7 +215,7 @@ async function makePlan(ex: Execution): Promise<{ goal: string; source: 'ai' | '
     const res = await generate({
       system: `You are the planner of the AI employee "${ex.agentId}" in a PKM-PI student team. Turn the request into a short executable plan using ONLY these tools. Do not answer the request yourself. Never invent data; when an essential input is missing (e.g. no file uploaded, unclear target), return "missing" with one clear question instead of steps. Steps run in order; a step can use earlier outputs via "fromStep"/"use". Always finish with verification steps for files you create. Max ${MAX_STEPS} steps.\n\nTOOLS:\n${catalog}`,
       prompt: `REQUEST: ${ex.instruction}\n${inputs.length ? `ADDITIONAL INPUT FROM THE TEAM: ${inputs.map((x) => x.text).join(' | ')}\n` : ''}${done.length ? `ALREADY DONE (do not repeat): ${done.map((d) => `${d.stepKey} ${d.tool}: ${d.summary}`).join(' | ')}\n` : ''}CONTEXT: active guideline: ${guide ? `${kbCode(guide.id)} "${guide.title}"` : 'NONE uploaded'}; files: ${files.map((f) => `${artCode(f.id)} ${f.fileName} (${f.kind}, ${f.source})`).join(', ') || 'none'}.\n${pb ? `RECOMMENDED PLAN (adapt if needed): ${JSON.stringify(pb.steps)}\n` : ''}\nReturn ONLY JSON:\n\`\`\`json\n{"goal":"...","steps":[{"id":"s1","tool":"tool.name","input":{},"why":"..."}],"missing":null}\n\`\`\``,
-      maxTokens: 1400,
+      maxTokens: 1400, honesty: false,
     }, { store: dbProviderStore });
     const j = parseJson(res.text);
     if (j?.missing && (!Array.isArray(j.steps) || !j.steps.length)) return { missing: String(j.missing).slice(0, 600) };
@@ -462,6 +473,9 @@ async function report(ex: Execution, ok: boolean) {
   for (const x of steps) if (x.status === 'done') { const j = JSON.stringify(x.output ?? ''); for (const m of j.matchAll(/\b(?:EV|TASK|KB)-\d+(?: p\.\d+(?: \(hal\. [^)]+\))?)?/g)) { refs.add(m[0]); if (refs.size >= 15) break; } }
   // External messages: "accepted by the API" is not "delivered".
   const msgs = await db.select({ id: schema.messages.id, status: schema.messages.status, error: schema.messages.error, channel: schema.conversations.channel }).from(schema.messages).innerJoin(schema.conversations, eq(schema.conversations.id, schema.messages.conversationId)).where(and(eq(schema.messages.executionId, ex.id), eq(schema.messages.direction, 'out')));
+  const webSrc: { ref: string; title: string; url: string }[] = [];
+  for (const x of steps) for (const r of ((x.status === 'done' && (x.output as any)?.results) || [])) if (r?.ref?.startsWith?.('WEB-') && !webSrc.some((w) => w.url === r.url)) webSrc.push({ ref: r.ref, title: String(r.title).slice(0, 90), url: r.url });
+  const unsure = steps.flatMap((x) => (x.status === 'done' && (x.output as any)?.unsure) || []).slice(0, 10) as string[];
   const done = group(['done']), waiting = group(['waiting_approval', 'waiting_child']), failed = group(['failed']), skipped = group(['skipped']);
   const lines = [
     `${icon[ex.status] ?? '⚠️'} ${execCode(ex.id)} · ${agent.name} · ${label[ex.status] ?? ex.status}`,
@@ -476,6 +490,8 @@ async function report(ex: Execution, ok: boolean) {
     ...files.map(fileLine),
     ...(msgs.length ? ['', 'Pesan keluar:', ...msgs.map((m) => `• ${m.channel} #${m.id}: ${m.status === 'delivered' || m.status === 'read' ? `terkirim & diterima (${m.status}, dilaporkan penyedia)` : m.status === 'sent' ? 'diterima API penyedia — status pengiriman belum dikonfirmasi' : m.status === 'failed' ? `gagal: ${m.error ?? ''}` : `${m.status} (belum dikirim)`}`)] : []),
     ...(refs.size ? ['', `Rujukan bukti/sumber: ${[...refs].join(', ')}`] : []),
+    ...(webSrc.length ? ['', 'Sumber internet (cek sendiri sebelum dipakai):', ...webSrc.map((w) => `• ${w.ref} ${w.title} — ${w.url}`)] : []),
+    ...(unsure.length ? ['', '⚠️ Agen TIDAK YAKIN pada poin berikut — coba cek sendiri ya:', ...unsure.map((u) => `• ${u}`)] : []),
     ...(pendingHuman.length ? ['', 'Masih perlu tindakan manusia:', ...pendingHuman.slice(0, 12).map((x) => `• ${x}`)] : []),
     ...(ex.error ? ['', `Masalah: ${ex.error}`] : []),
     '',
@@ -527,26 +543,52 @@ export async function onExecApproval(approval: typeof schema.approvals.$inferSel
 
 // ------------------------------------------------------------------ scheduling
 /** Picks runnable executions (parents whose children finished included) and runs them within the time budget. */
+/**
+ * Runs queued executions. Several AI employees work AT THE SAME TIME (one execution per agent, up to EXEC_CONCURRENCY
+ * lanes, default 3), so e.g. Raka, Sena and Bima can each finish their part of a delegated job in parallel.
+ * Each execution is still claimed with a lease, so two invocations can never run the same one.
+ */
 export async function drainExecutions(budgetMs = 230_000) {
   const t0 = Date.now();
   const tried = new Set<number>();
-  while (Date.now() - t0 < budgetMs - 5000) {
+  const busyAgents = new Set<string>();
+  const lanes = Math.max(1, Math.min(5, Number(process.env.EXEC_CONCURRENCY ?? 3)));
+  const pick = async (): Promise<Execution | undefined> => {
     const now = new Date();
     const cands = await db.select().from(schema.executions).where(and(inArray(schema.executions.status, RUNNABLE), or(isNull(schema.executions.lockedUntil), lt(schema.executions.lockedUntil, now)))).orderBy(asc(schema.executions.id)).limit(20);
-    let picked: Execution | undefined;
     for (const c of cands) {
-      if (tried.has(c.id)) continue;
+      if (tried.has(c.id) || busyAgents.has(c.agentId)) continue;
       const waiting = await db.select().from(schema.executionSteps).where(and(eq(schema.executionSteps.executionId, c.id), eq(schema.executionSteps.status, 'waiting_child')));
       if (waiting.length) {
         const kids = await db.select().from(schema.executions).where(inArray(schema.executions.id, waiting.map((w) => w.childExecutionId!)));
         if (!kids.some((k) => TERMINAL.includes(k.status))) { tried.add(c.id); continue; }
       }
-      picked = c; break;
+      tried.add(c.id); busyAgents.add(c.agentId);   // reserve synchronously before the next await
+      return c;
     }
-    if (!picked) return;
-    tried.add(picked.id);
-    await runSlice(picked.id, Math.max(20_000, budgetMs - (Date.now() - t0) - 5000)).catch((e) => console.error('[exec] slice', e));
-  }
+    return undefined;
+  };
+  let picking = Promise.resolve();
+  let active = 0;
+  const lane = async () => {
+    while (Date.now() - t0 < budgetMs - 5000) {
+      let next: Execution | undefined;
+      // Serialise picking so two lanes never take the same execution or agent.
+      const p = picking.then(async () => { next = await pick(); }); picking = p.catch(() => {}); await p;
+      if (!next) {
+        if (active === 0) return;
+        // Another lane is still working and may create sub-tasks (delegation) — wait briefly, then look again.
+        await new Promise((r) => setTimeout(r, 1500)); continue;
+      }
+      active++;
+      try { await runSlice(next.id, Math.max(20_000, budgetMs - (Date.now() - t0) - 5000)); }
+      catch (e) { console.error('[exec] slice', e); }
+      finally { busyAgents.delete(next.agentId); active--; }
+      // A finished child may unblock its parent: let it be considered again.
+      if (next.parentId) tried.delete(next.parentId);
+    }
+  };
+  await Promise.all(Array.from({ length: lanes }, lane));
 }
 
 /** Called by housekeeping: resume runs blocked only by the AI provider once one is available again. */

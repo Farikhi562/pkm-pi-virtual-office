@@ -9,7 +9,8 @@ import { PROVIDERS } from '@/lib/llm/manager';
 import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Field, PageHeader } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
-import { healthCheckAction, saveProviderAction } from '../../actions';
+import { healthCheckAction, saveProviderAction, webSearchSettingsAction } from '../../actions';
+import { webStatus } from '@/lib/web/search';
 import { fmtDateTime } from '@/lib/util';
 
 export const dynamic = 'force-dynamic';
@@ -24,7 +25,7 @@ const HELP: Record<string, React.ReactNode> = {
 export default async function ProvidersPage({ searchParams }: { searchParams: Promise<{ welcome?: string }> }) {
   const me = await requireMember();
   const admin = can(me, 'provider.manage');
-  const [rows, events, ready] = await Promise.all([db.select().from(schema.providerConfigs), recentProviderEvents(40), anyProviderReady()]);
+  const [rows, events, ready, web] = await Promise.all([db.select().from(schema.providerConfigs), recentProviderEvents(40), anyProviderReady(), webStatus()]);
   const ram = Math.round(os.totalmem() / 1024 ** 3);
   const rec = ram <= 8 ? 'llama3.2:3b or qwen2.5:3b (light: llama3.2:1b)' : ram <= 16 ? 'llama3.1:8b or qwen2.5:7b (light: llama3.2:3b)' : 'qwen2.5:14b or llama3.1:8b (light: llama3.2:3b)';
   const welcome = (await searchParams).welcome;
@@ -33,6 +34,19 @@ export default async function ProvidersPage({ searchParams }: { searchParams: Pr
     <div className="p-4 md:p-6">
       <LiveRefresh />
       <PageHeader title="AI provider settings" subtitle="Free-only mode is locked on: unknown or paid models are rejected and the app never switches to paid providers." actions={<Badge tone={ready.ready ? 'green' : 'amber'}>{ready.ready ? `current: ${ready.reason}` : 'no provider available'}</Badge>} />
+      <Card title={<span className="flex items-center gap-2">Internet search for agents <Badge tone={web.enabled ? 'green' : 'gray'}>{web.enabled ? 'on' : 'off'}</Badge></span>} className="mb-4">
+        <p className="text-sm text-white/70">Agents can search the internet with the <b>web.search</b> tool (and you with <code>/web search …</code>). It uses the official <b>Tavily</b> search API — free <i>keyless</i> access out of the box, or a free Tavily key (1,000 searches/month, no credit card) for higher limits. If Tavily is unavailable, only Wikipedia is searched and the result says so. Every internet answer lists its links as [WEB-n] so you can check them.</p>
+        <p className="mt-2 text-xs text-white/50">Mode: {web.mode}{web.key ? ` · key ${web.key}` : ''}{web.lastOk ? ` · last success ${fmtDateTime(web.lastOk)}` : ''}{web.lastError ? ` · last problem: ${web.lastError}` : ''}</p>
+        {admin && <div className="mt-3 flex flex-wrap items-end gap-3">
+          <ActionForm action={webSearchSettingsAction} className="flex flex-wrap items-end gap-2">
+            <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" defaultChecked={web.enabled} /> enabled</label>
+            <Field label="Tavily API key (optional, free)"><input className="input" name="tavilyKey" type="password" autoComplete="off" placeholder={web.key ? 'saved — leave empty to keep' : 'tvly-…'} /></Field>
+            {web.key && <label className="flex items-center gap-1 text-xs text-white/50"><input type="checkbox" name="removeKey" /> remove key</label>}
+            <Submit>Save</Submit>
+          </ActionForm>
+          <ActionForm action={webSearchSettingsAction} resetOnSuccess={false}><input type="hidden" name="op" value="test" /><button className="btn-ghost">Test search</button></ActionForm>
+        </div>}
+      </Card>
       {welcome && cloud && <Card className="mb-4 border-brand-400/40"><div className="font-semibold">Welcome! Setup step 2 of 3: connect a free AI provider</div>
         <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm text-white/70"><li>Create a free Gemini API key in Google AI Studio (project without billing) and/or a free Groq key.</li><li>Paste it in the Gemini or Groq card below (stored encrypted), or add GEMINI_API_KEY / GROQ_API_KEY in Vercel → Project → Settings → Environment Variables and redeploy.</li><li>Run the health check, then invite your teammates from the Team page.</li></ol>
         <p className="mt-2 text-xs text-white/50">Tasks, proposal, finance and the office all work without an AI provider; only agent jobs wait. Ollama runs on your own computer and is not reachable from this cloud deployment.</p></Card>}

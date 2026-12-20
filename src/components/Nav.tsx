@@ -32,12 +32,12 @@ export const NAV: { href: string; label: string; icon: any; group?: string }[] =
 export function Nav({ approvals }: { approvals: number }) {
   const path = usePathname();
   return (
-    <nav className="flex gap-1 overflow-x-auto px-2 pb-2 md:max-h-[calc(100vh-170px)] md:flex-col md:overflow-y-auto md:px-3 md:pb-0">
+    <nav className="flex flex-col gap-0.5 px-3 md:max-h-[calc(100vh-170px)] md:overflow-y-auto">
       {NAV.map(({ href, label, icon: Icon, group }, i) => {
-        const header = group && NAV[i - 1]?.group !== group ? <div key={group} className="mt-3 hidden px-3 text-[10px] uppercase tracking-widest text-white/35 md:block">{group}</div> : null;
+        const header = group && NAV[i - 1]?.group !== group ? <div key={group} className="mt-3 px-3 text-[10px] uppercase tracking-widest text-white/35">{group}</div> : null;
         const active = path === href || path.startsWith(href + '/');
         return [header,
-          <Link key={href} href={href} className={clsx('flex shrink-0 items-center gap-2 rounded-lg px-3 py-2 text-sm', active ? 'bg-brand-500/20 text-white' : 'text-white/60 hover:bg-white/5 hover:text-white')}>
+          <Link key={href} href={href} className={clsx('flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm md:py-2', active ? 'bg-brand-500/20 text-white' : 'text-white/60 hover:bg-white/5 hover:text-white')}>
             <Icon size={16} />
             <span>{label}</span>
             {href === '/approvals' && approvals > 0 && <span className="ml-auto rounded-full bg-amber-500 px-1.5 text-[10px] font-bold text-black">{approvals}</span>}

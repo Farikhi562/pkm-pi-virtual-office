@@ -389,6 +389,13 @@ export const COMMANDS: CommandSpec[] = [
     const hits = await searchKnowledge(c.args.join(' '), { limit: 6 });
     return ok(hits.length ? `${hits.length} passage(s)` : 'No matching passage.', { table: { columns: ['Source', 'Section', 'Text'], rows: hits.map((h) => [h.cite, h.section.slice(0, 50), h.text.replace(/\s+/g, ' ').slice(0, 160)]) } });
   } },
+  { path: ['web', 'search'], summary: 'Search the internet (free Tavily API, Wikipedia fallback) — results with links', usage: '/web search <words>', run: async (c) => {
+    const q = c.args.join(' ').trim();
+    if (q.length < 3) return { ok: false, text: 'Usage: /web search <words>' };
+    const { webSearch } = await import('@/lib/web/search');
+    const r = await webSearch(q, 6);
+    return ok(r.results.length ? `${r.results.length} result(s) via ${r.provider}${r.note ? ` — ${r.note}` : ''}. Internet sources: check them yourself before relying on them.` : `No results${r.note ? ` — ${r.note}` : ''}.`, { table: { columns: ['Title', 'Link', 'Snippet'], rows: r.results.map((x) => [x.title.slice(0, 60), x.url, x.snippet.slice(0, 140)]) } });
+  } },
   // ---------- providers ----------
   { path: ['provider', 'status'], summary: 'Free LLM provider status', usage: '/provider status', run: async () => {
     const list = await dbProviderStore.list(); const ready = await anyProviderReady();

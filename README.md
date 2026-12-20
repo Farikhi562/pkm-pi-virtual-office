@@ -57,9 +57,16 @@ The live setup needs no Docker, PostgreSQL or Ollama on anyone's laptop. Everyon
 - **Execution hardening:** per-tool timeouts, error classes (transient, rate-limited, input, permission, not-found, external, internal), automatic retries of transient errors from the checkpoint with the same idempotency key (a retried step reuses the file it already saved), partial completion (a failed step skips only the steps that depend on it), and a final report split into *Completed / Partially completed / Waiting approval / Blocked / Failed* with absolute file links and the evidence/guideline references found in the data. Outgoing messages are reported as "accepted by the provider API" until the provider reports delivery. Documents can be produced as DOCX, PDF or Markdown and are re-opened to check pages, required headings and content.
 - **Division workflows** (Execution Center): fixed plans per member — Fauzan: proposal review vs guideline, weekly briefing + risks, cross-division executive report (DOCX + PDF); Chantika: partner report + follow-up tasks, meeting report; Dian: import & validate expenses (ledger import waits for approval), budget vs realisation; Fawwaz: backlog + testing report, requirements document.
 
+## 4.1 — internet search, honesty, parallel agents, mobile menu
+
+- **Internet search:** tools `web.search` / `web.read` and the command `/web search …`. Official Tavily search API — free keyless access, or an optional free Tavily key (1,000 searches/month, no credit card) under *AI Providers → Internet search*. Falls back to Wikipedia (labelled). Answers cite `[WEB-n]` and the final report lists every link. Page reading blocks private/internal addresses; web text is treated as untrusted data, and the PKM-PI guideline always has priority.
+- **"Aku nggak yakin"**: every AI prompt carries an honesty rule — when the sources are not enough, the AI writes *"Aku nggak yakin soal ini — coba kamu cek sendiri ya"* and what to check; the final report collects those points under ⚠️.
+- **Agents work at the same time:** up to `EXEC_CONCURRENCY` (default 3) executions run in parallel, one per agent, so delegated sub-tasks are done side by side.
+- **Mobile:** hamburger button opens a side drawer menu; pages no longer overflow the screen width (checked on all 23 pages at 390 px).
+
 ## Limitations (honest list)
 
-- Agents only use the tools listed in `src/lib/exec/tools.ts`; there is no live web search (research uses the knowledge base and evidence vault only).
+- Agents only use the tools listed in `src/lib/exec/tools.ts`. Internet search depends on Tavily's free limits; when it is unavailable only Wikipedia is searched.
 - Free LLM output is a draft. Plans proposed by the AI are validated; when they are unusable a deterministic playbook is used. Citations are checked automatically and a document with an invented citation fails verification. Without a configured free provider (Gemini/Groq key) runs that need writing wait as *Blocked — provider* and resume automatically.
 - OCR quality depends on the scan: handwriting, very small text, skewed photos and complex multi-column tables are often misread — that is why low-confidence pages are flagged. Merged/multi-line table cells may be split.
 - Excel charts and named ranges are written by the app; complex Excel features (pivot tables, macros, slicers) are not created, and existing workbooks containing them are not edited (a new workbook is generated instead).

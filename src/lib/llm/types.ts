@@ -20,6 +20,7 @@ export interface LLMRequest {
   maxTokens?: number;
   temperature?: number;
   light?: boolean;                // route to the configured lightweight model when available
+  honesty?: boolean;              // default true: append the 'say you are not sure' rule to the system prompt
 }
 
 export interface LLMResult { text: string; provider: ProviderId; model: string; promptTokens?: number; outputTokens?: number }

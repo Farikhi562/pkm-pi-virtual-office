@@ -1,3 +1,4 @@
+import { UNSURE_RULE } from './honesty';
 import type { LLMProvider, LLMRequest, LLMResult, ProviderId, ProviderSettings } from './types';
 import { NoProviderAvailableError, ProviderError } from './types';
 import { checkFreeModel } from './freeOnly';
@@ -47,7 +48,8 @@ export function usableProviders(all: ProviderSettings[], now = new Date(), regis
   return out;
 }
 
-export async function generate(req: LLMRequest, opt: GenerateOptions): Promise<GenerateOutcome> {
+export async function generate(req0: LLMRequest, opt: GenerateOptions): Promise<GenerateOutcome> {
+  const req: LLMRequest = req0.honesty === false ? req0 : { ...req0, system: `${req0.system}\n\n${UNSURE_RULE}` };
   const registry = opt.providers ?? PROVIDERS;
   const sleep = opt.sleep ?? defaultSleep;
   const timeoutMs = opt.timeoutMs ?? Number(process.env.LLM_TIMEOUT_MS ?? 90000);

@@ -32,11 +32,14 @@ const server = http.createServer((req, res) => {
   req.on('end', () => {
     res.setHeader('content-type', 'application/json');
     if (req.url === '/api/tags') return res.end(JSON.stringify({ models: [{ name: 'test-model:1b' }] }));
-    const b = JSON.parse(body || '{}'); const sys: string = b.messages?.[0]?.content ?? '';
+    const b = JSON.parse(body || '{}'); const sys: string = b.messages?.[0]?.content ?? ''; const user: string = b.messages?.[1]?.content ?? '';
+    systems.push(sys);
     const reply = (content: string) => res.end(JSON.stringify({ message: { content }, prompt_eval_count: 10, eval_count: 10 }));
     if (sys.includes('professional employee')) {
       const words = Array.from({ length: 140 }, (_, i) => `kata${i}`).join(' ');
-      return reply(`# Laporan\n\n## Ringkasan\nIsi ringkasan berdasarkan data.\n\n## Rincian\n| Bagian | Status |\n|---|---|\n| A | Belum |\n\n## Rekomendasi (AI)\n- Lengkapi data.\n\n${words}`);
+      const web = /WEB-1/.test(user) ? '\n\nHarga rata-rata disebut di [WEB-1].\n\n## Sumber internet\n- [WEB-1] contoh' : '';
+      const ragu = /ragu/.test(user) ? '\n\n- Batas biaya transport: Aku nggak yakin soal ini — coba kamu cek sendiri ya. Cek panduan bagian RAB.' : '';
+      return reply(`# Laporan\n\n## Ringkasan\nIsi ringkasan berdasarkan data.\n\n## Rincian\n| Bagian | Status |\n|---|---|\n| A | Belum |\n\n## Rekomendasi (AI)\n- Lengkapi data.${web}${ragu}\n\n${words}`);
     }
     return reply('ok');
   });
@@ -44,6 +47,8 @@ const server = http.createServer((req, res) => {
 
 // Intercepted provider HTTP (Telegram, Microsoft identity + Graph). Behaviour is switchable per test.
 const calls: string[] = [];
+const systems: string[] = [];
+let tavilyMode: 'ok' | 'down' = 'ok';
 let tgMode: 'ok' | 'ratelimit' = 'ok';
 let graphETag = '"etag-1"';
 const realFetch = globalThis.fetch;
@@ -56,6 +61,13 @@ globalThis.fetch = (async (url: any, init?: any) => {
     const result = method === 'getMe' ? { username: 'pkm_test_bot' } : method === 'getWebhookInfo' ? { url: 'https://pkm.example.test/api/channels/telegram', pending_update_count: 0 } : method === 'sendMessage' ? { message_id: 77 } : true;
     return new Response(JSON.stringify({ ok: true, result }), { headers: { 'content-type': 'application/json' } });
   }
+  if (u.startsWith('https://api.tavily.com/')) {
+    calls.push(`tavily ${u.split('/').pop()} ${init?.headers?.['x-tavily-access-mode'] ?? 'key'}`);
+    if (tavilyMode === 'down') return new Response(JSON.stringify({ detail: { error: 'rate limit' } }), { status: 429 });
+    if (u.endsWith('/search')) return new Response(JSON.stringify({ results: [{ title: 'Harga kemasan kertas 2026', url: 'https://contoh.example/harga', content: 'Harga kemasan kertas rata-rata Rp2.500 per buah.' }, { title: 'Panduan PKM', url: 'https://contoh.example/pkm', content: 'PKM-PI adalah program ...' }] }), { headers: { 'content-type': 'application/json' } });
+    return new Response(JSON.stringify({ results: [{ url: 'https://contoh.example/harga', title: 'Harga kemasan kertas 2026', raw_content: 'Isi lengkap halaman: harga kemasan kertas Rp2.500.' }] }), { headers: { 'content-type': 'application/json' } });
+  }
+  if (u.includes('.wikipedia.org/w/api.php')) { calls.push('wikipedia'); return new Response(JSON.stringify({ query: { search: [{ title: 'Program Kreativitas Mahasiswa', snippet: 'Program <b>Kreativitas</b> Mahasiswa', timestamp: '2026-01-01' }] } }), { headers: { 'content-type': 'application/json' } }); }
   if (u.startsWith('https://login.microsoftonline.com/')) return new Response(JSON.stringify({ access_token: 'at', refresh_token: 'rt' }), { headers: { 'content-type': 'application/json' } });
   if (u.startsWith('https://graph.microsoft.com/')) {
     calls.push(`${init?.method ?? 'GET'} ${u}`);
@@ -375,4 +387,59 @@ describe('Integration Health Center', () => {
     const fresh = await M.files.getArtifact(a.id);
     expect((fresh.meta as any).onedrive.history.map((h: any) => h.action)).toEqual(['import', 'sync_back', 'sync_conflict']);
   });
+});
+
+describe('Internet search, honesty and parallel work', () => {
+  it('web.search uses Tavily keyless and numbers results; falls back to Wikipedia (labelled) when Tavily is down', async () => {
+    const ctx = { executionId: 0, agentId: 'operations', requestedBy: 'chantika', stepKey: 's1', idempotencyKey: 'w1', memory: {}, instruction: '' };
+    const r = await M.tools.TOOLS['web.search'].run({ query: 'harga kemasan kertas' }, ctx);
+    expect(r.output.provider).toBe('tavily-keyless');
+    expect(r.output.results.map((x: any) => x.ref)).toEqual(['WEB-1', 'WEB-2']);
+    expect(calls).toContain('tavily search keyless');
+    tavilyMode = 'down';
+    const f = await M.tools.TOOLS['web.search'].run({ query: 'program kreativitas mahasiswa' }, ctx);
+    expect(f.output.provider).toBe('wikipedia');
+    expect(f.output.note).toMatch(/only Wikipedia/);
+    tavilyMode = 'ok';
+  });
+  it('web.read refuses private network addresses', async () => {
+    const { webRead } = await import('@/lib/web/search');
+    await expect(webRead('http://127.0.0.1:5432/')).rejects.toThrow(/Private/);
+    await expect(webRead('http://169.254.169.254/latest/meta-data')).rejects.toThrow(/Private/);
+    await expect(webRead('file:///etc/passwd')).rejects.toThrow(/http/);
+  });
+  it('an internet research request is planned with web.search, cites [WEB-n] and lists the links in the report', async () => {
+    const { execution } = await M.ex.createExecution({ agentId: 'operations', instruction: 'Cari di internet harga kemasan kertas terbaru untuk UMKM mitra', requestedBy: 'chantika' });
+    const e = await runToEnd(execution.id);
+    const st = await steps(e.id);
+    expect(st.map((x: any) => x.tool).slice(0, 2)).toEqual(['web.search', 'web.read']);
+    expect(e.status).toBe('COMPLETED');
+    expect(st.find((x: any) => x.tool === 'document.write').output.citations.invalid).toEqual([]);
+    expect(e.finalReport).toMatch(/Sumber internet/);
+    expect(e.finalReport).toMatch(/https:\/\/contoh\.example\/harga/);
+  }, 60000);
+  it('every AI prompt carries the honesty rule; points the AI is unsure about are flagged in the report', async () => {
+    expect(systems.some((x) => x.includes('Aku nggak yakin soal ini'))).toBe(true);
+    const { execution } = await M.ex.createExecution({ agentId: 'technical', instruction: 'uji ragu', requestedBy: 'fawwaz', plan: { goal: 'ragu', steps: [
+      { id: 's1', tool: 'tech.read', input: {}, why: 'data' },
+      { id: 's2', tool: 'document.write', input: { title: 'Uji ragu', brief: 'tulis yang ragu', use: ['s1'] }, why: 'text' },
+    ] } });
+    const e = await runToEnd(execution.id);
+    expect(e.finalReport).toMatch(/TIDAK YAKIN/);
+    expect(e.finalReport).toMatch(/Batas biaya transport/);
+  }, 60000);
+  it('several AI employees work at the same time', async () => {
+    const z = require('zod');
+    const spans: Record<string, [number, number]> = {};
+    M.tools.registerTool({ name: 'test.slow', agents: 'all', description: 'test', example: {}, schema: z.object({}), run: async (_: any, ctx: any) => { const a = Date.now(); await new Promise((r) => setTimeout(r, 1500)); spans[ctx.agentId] = [a, Date.now()]; return { output: { ok: true }, summary: 'ok' }; } });
+    const ids = [];
+    for (const agentId of ['operations', 'finance', 'technical']) ids.push((await M.ex.createExecution({ agentId, instruction: `uji paralel ${agentId}`, requestedBy: 'fauzan', plan: { goal: 'p', steps: [{ id: 's1', tool: 'test.slow', input: {}, why: 'x' }] } })).execution.id);
+    const t0 = Date.now();
+    await M.ex.drainExecutions(60000);
+    expect(Date.now() - t0).toBeLessThan(4200);                 // sequential would take ≥ 4.5 s
+    const v = Object.values(spans);
+    expect(v.length).toBe(3);
+    expect(Math.max(...v.map((x) => x[0])) < Math.min(...v.map((x) => x[1]))).toBe(true);   // all three overlapped
+    for (const id of ids) expect((await M.ex.getExecution(id)).status).toBe('COMPLETED');
+  }, 60000);
 });
