@@ -12,6 +12,7 @@ import { createApproval } from '@/lib/services/core';
 import { generate } from '@/lib/llm/manager';
 import { dbProviderStore } from '@/lib/llm/store';
 import { taskCode } from '@/lib/util';
+import { detectIntent } from './intent';
 import type { Actor } from '@/lib/rbac';
 import { can } from '@/lib/rbac';
 
@@ -87,6 +88,31 @@ export function routeAgent(text: string, actor: Actor) {
   return can(actor, `agent.use.${pick}` as any) ? pick : 'coordinator';
 }
 
+
+// ------------------------------------------------------------------ instant answers (real data, no AI job)
+function helpText(member: typeof schema.members.$inferSelect) {
+  return `Halo ${member.fullName.split(' ')[0]}! Aku asisten Virtual Office PKM-PI.\n\nTinggal tulis biasa, contoh:\n• "buatkan laporan progres proposal"\n• "Raka, buatkan caption Instagram kegiatan minggu ini"\n• "minggu ini ada perkembangan apa?"\n• "mitraku udah ketemu Warung Cirebonan" (otomatis dicatat)\n\nPerintah cepat:\n/status — ringkasan proyek\n/tugas — tugas saya\n/agents — daftar agen\n/approval — persetujuan menunggu\n/exec N — status pekerjaan\n/jawab N teks · /batal N\n/setuju N · /tolak N\n/catat teks · /salah N\n\nKirim PDF/DOCX/Excel untuk diproses. Konten Instagram tidak pernah terbit tanpa persetujuan.`;
+}
+async function statusReply(memberId: string) {
+  const { TOOLS } = await import('@/lib/exec/tools');
+  const r = await TOOLS['project.report'].run({}, { executionId: 0, agentId: 'coordinator', requestedBy: memberId, stepKey: 'cmd', idempotencyKey: 'cmd', memory: {}, instruction: '' });
+  const o = r.output;
+  return `📊 Status proyek (${o.today})\nTugas selesai: ${o.progress.done}/${o.progress.total}\nProposal final: ${o.proposal.final}/${o.proposal.total} (kosong ${o.proposal.empty})\nRisiko tinggi/kritis: ${o.risks.filter((x: any) => ['high', 'critical'].includes(x.level)).map((x: any) => `${x.code} ${x.title}`).slice(0, 5).join('; ') || 'tidak ada'}\nTerblokir: ${o.blocked.map((b: any) => b.code).join(', ') || 'tidak ada'}\n(Dihitung langsung dari data aplikasi.)`;
+}
+async function tasksReply(member: typeof schema.members.$inferSelect) {
+  const rows = (await db.select().from(schema.tasks).where(eq(schema.tasks.ownerMemberId, member.id))).filter((x) => x.status !== 'done');
+  return rows.length ? rows.slice(0, 15).map((x) => `• ${taskCode(x.id)} ${x.title} — ${x.status}${x.dueDate ? `, tenggat ${x.dueDate}` : ''}`).join('\n') : 'Tidak ada tugas terbuka untuk Anda.';
+}
+async function approvalsReply(actor: Actor) {
+  const rows = (await db.select().from(schema.approvals).where(eq(schema.approvals.status, 'pending')).orderBy(desc(schema.approvals.id)).limit(30)).filter((a) => can(actor, `approval.${a.domain}` as any));
+  return rows.length ? rows.slice(0, 10).map((a) => `#${a.id} [${a.domain}] ${a.summary}`).join('\n') + '\n\nBalas /setuju N atau /tolak N.' : 'Tidak ada persetujuan yang menunggu Anda.';
+}
+async function agentsReply(actor: Actor) {
+  const rows = await db.select().from(schema.agents);
+  const lines = rows.map((a) => `• ${a.name} (${a.role}) — ${a.status === 'IDLE' ? 'siap' : a.status.toLowerCase()}${a.statusDetail ? `: ${a.statusDetail}`.slice(0, 80) : ''}${can(actor, `agent.use.${a.id}` as any) ? '' : ' 🔒 bukan divisi Anda'}`);
+  return `Agen yang bisa dikasih tugas:\n${lines.join('\n')}\n\nContoh: "Raka, buatkan caption Instagram kegiatan minggu ini". Tanpa menyebut nama, tugas dikoordinasikan Lumi.`;
+}
+
 /** Commands and requests from a linked team member (Telegram or WhatsApp). Returns the immediate reply. */
 export async function handleMemberText(member: typeof schema.members.$inferSelect, channel: 'telegram' | 'whatsapp', threadRef: string, text: string): Promise<string> {
   const actor: Actor = { id: member.id, role: member.role, division: member.division };
@@ -96,18 +122,10 @@ export async function handleMemberText(member: typeof schema.members.$inferSelec
   if (cmd) {
     const [, c, arg] = cmd;
     switch (c.toLowerCase()) {
-      case 'start': case 'help':
-        return `Halo ${member.fullName.split(' ')[0]}! Kirim permintaan biasa (mis. "buatkan laporan progres proposal") dan AI akan mengerjakannya, lalu mengirim hasil & file ke sini.\nKirim juga kabar/info biasa (mis. "mitraku udah ketemu Warung Cirebonan" atau "tadi beli kardus 150rb") — otomatis dicatat ke database.\n\nPerintah:\n/catat teks — paksa catat info\n/salah N — batalkan catatan CAP-N\n/status — ringkasan proyek\n/tugas — tugas saya\n/exec N — status pekerjaan EXEC-N\n/jawab N teks — beri input yang diminta agen\n/batal N — batalkan EXEC-N\n/approval — persetujuan menunggu\n/setuju N · /tolak N — putuskan persetujuan\nKirim PDF/DOCX (tambahkan #panduan untuk panduan resmi) atau Excel/CSV untuk diproses.`;
-      case 'status': {
-        const { TOOLS } = await import('@/lib/exec/tools');
-        const r = await TOOLS['project.report'].run({}, { executionId: 0, agentId: 'coordinator', requestedBy: member.id, stepKey: 'cmd', idempotencyKey: 'cmd', memory: {}, instruction: '' });
-        const o = r.output;
-        return `📊 Status proyek (${o.today})\nTugas selesai: ${o.progress.done}/${o.progress.total}\nProposal final: ${o.proposal.final}/${o.proposal.total} (kosong ${o.proposal.empty})\nRisiko tinggi/kritis: ${o.risks.filter((x: any) => ['high', 'critical'].includes(x.level)).map((x: any) => `${x.code} ${x.title}`).slice(0, 5).join('; ') || 'tidak ada'}\nTerblokir: ${o.blocked.map((b: any) => b.code).join(', ') || 'tidak ada'}\n(Dihitung langsung dari data aplikasi.)`;
-      }
-      case 'tugas': case 'tasks': {
-        const rows = (await db.select().from(schema.tasks).where(eq(schema.tasks.ownerMemberId, member.id))).filter((x) => x.status !== 'done');
-        return rows.length ? rows.slice(0, 15).map((x) => `• ${taskCode(x.id)} ${x.title} — ${x.status}${x.dueDate ? `, tenggat ${x.dueDate}` : ''}`).join('\n') : 'Tidak ada tugas terbuka untuk Anda.';
-      }
+      case 'start': case 'help': return helpText(member);
+      case 'agents': case 'agen': return agentsReply(actor);
+      case 'status': return statusReply(member.id);
+      case 'tugas': case 'tasks': return tasksReply(member);
       case 'exec': {
         const ex = await getExecution(Number(arg)).catch(() => null);
         if (!ex || (ex.requestedBy !== member.id && actor.role !== 'ADMIN')) return 'Pekerjaan tidak ditemukan.';
@@ -124,10 +142,7 @@ export async function handleMemberText(member: typeof schema.members.$inferSelec
         if (!ex || (ex.requestedBy !== member.id && actor.role !== 'ADMIN')) return 'Pekerjaan tidak ditemukan.';
         await cancelExecution(ex.id, member.id); return `${execCode(ex.id)} dibatalkan.`;
       }
-      case 'approval': case 'approvals': {
-        const rows = (await db.select().from(schema.approvals).where(eq(schema.approvals.status, 'pending')).orderBy(desc(schema.approvals.id)).limit(30)).filter((a) => can(actor, `approval.${a.domain}` as any));
-        return rows.length ? rows.slice(0, 10).map((a) => `#${a.id} [${a.domain}] ${a.summary}`).join('\n') + '\n\nBalas /setuju N atau /tolak N.' : 'Tidak ada persetujuan yang menunggu Anda.';
-      }
+      case 'approval': case 'approvals': return approvalsReply(actor);
       case 'setuju': case 'approve': case 'tolak': case 'reject': {
         const { decideApproval } = await import('@/lib/services/domains');
         const ok = /setuju|approve/.test(c);
@@ -148,6 +163,12 @@ export async function handleMemberText(member: typeof schema.members.$inferSelec
       default: return 'Perintah tidak dikenal. Kirim /help.';
     }
   }
+  const quick = detectIntent(t);
+  if (quick === 'progress') return statusReply(member.id);
+  if (quick === 'tasks') return tasksReply(member);
+  if (quick === 'approvals') return approvalsReply(actor);
+  if (quick === 'agents') return agentsReply(actor);
+  if (quick === 'help') return helpText(member);
   const pending = await db.select().from(schema.executions).where(and(eq(schema.executions.requestedBy, member.id), eq(schema.executions.status, 'WAITING_INPUT'), eq(schema.executions.channel, channel))).orderBy(desc(schema.executions.id)).limit(1);
   if (pending[0] && /^(re:|jawab:)/i.test(t)) {
     await provideInput(pending[0].id, member.id, t.replace(/^(re:|jawab:)\s*/i, '')); return `Input diterima — ${execCode(pending[0].id)} dilanjutkan.`;
