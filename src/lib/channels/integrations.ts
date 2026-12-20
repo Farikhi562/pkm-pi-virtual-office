@@ -20,6 +20,9 @@ export const isUp = (status: string) => status === 'connected' || status === 'co
 export const STATUS_LABEL: Record<string, string> = { not_connected: 'Not configured', configuration_required: 'Configuration required', connected: 'Connected but unverified', connected_unverified: 'Connected but unverified', verified: 'Connected and verified', permission_incomplete: 'Permission incomplete', token_expired: 'Token expired', rate_limited: 'Rate limited', error: 'Error' };
 export const GRAPH = 'https://graph.facebook.com/v21.0';
 export const IG_GRAPH = 'https://graph.instagram.com/v21.0';
+/** Unified Login (Meta apps created since 2026): Instagram API on graph.facebook.com with a Business Integration system-user token. */
+export const FB_GRAPH = 'https://graph.facebook.com/v27.0';
+export const igHost = (c: { publicConfig: Record<string, any> }) => (c.publicConfig.mode === 'unified' ? FB_GRAPH : IG_GRAPH);
 
 /** Fields per integration. secret=true values are encrypted and never shown again. */
 export const FIELDS: Record<IntegrationId, { key: string; label: string; secret?: boolean; help: string; optional?: boolean }[]> = {
@@ -35,8 +38,9 @@ export const FIELDS: Record<IntegrationId, { key: string; label: string; secret?
     { key: 'notificationTemplate', label: 'Approved template for proactive notifications (optional)', help: 'Only used when "allow template messages" is switched on. Template messages may be charged by Meta.', optional: true },
   ],
   instagram: [
-    { key: 'appId', label: 'Instagram app ID', help: 'Meta App → Instagram → API setup with Instagram login.' },
-    { key: 'appSecret', label: 'Instagram app secret', secret: true, help: 'Same page. Used for OAuth and webhook signatures.' },
+    { key: 'accessToken', label: 'Access token (Unified Login — from step 2 "Generate access token")', secret: true, help: 'Meta App → Use cases → Instagram API → 2. Generate access token. Paste it here only.', optional: true },
+    { key: 'appSecret', label: 'Meta app secret', secret: true, help: 'Meta App → App settings → Basic → App secret. Used to verify webhook signatures.' },
+    { key: 'appId', label: 'Instagram app ID (only for old apps with "API setup with Instagram login")', help: 'Leave empty for new apps (Unified Login).', optional: true },
   ],
   msgraph: [
     { key: 'clientId', label: 'Azure app (client) ID', help: 'portal.azure.com → App registrations → New registration (personal + work accounts).' },
@@ -102,6 +106,7 @@ export async function configureIntegration(actor: Actor, id: IntegrationId, valu
   const cur = await loadIntegration(id);
   if (!cur.publicConfig.webhookVerifyToken) pub.webhookVerifyToken = randomToken(18);
   if (id === 'telegram' && !cur.secrets.webhookSecret) secrets.webhookSecret = randomToken(24);
+  if (id === 'instagram' && secrets.accessToken) { pub.mode = 'unified'; pub.tokenExpiresAt = null; }
   // New credentials invalidate earlier verification proof.
   if (Object.keys(secrets).some((k) => k !== 'webhookSecret')) pub.verifiedAt = null;
   await store(id, { secrets, publicConfig: pub, by: actor.id });
@@ -170,19 +175,35 @@ export async function checkIntegration(id: IntegrationId): Promise<Loaded> {
       await setStatus(id, missing.length ? 'permission_incomplete' : 'connected', `${p.verified_name} ${p.display_phone_number} · quality ${p.quality_rating ?? 'n/a'}${missing.length ? ` · still needed: ${missing.join('; ')}` : ''}`, { displayPhone: p.display_phone_number, verifiedName: p.verified_name });
       await recordOp(id, 'read phone number', true);
     } else if (id === 'instagram') {
-      if (!c.publicConfig.appId || !c.secrets.appSecret) { await setStatus(id, 'configuration_required', 'App ID and app secret are required.'); return loadIntegration(id); }
-      if (!c.secrets.accessToken) { await setStatus(id, 'configuration_required', 'Press "Connect Instagram account" to sign in with the Instagram Professional account.'); return loadIntegration(id); }
-      const me = await meta(`${IG_GRAPH}/me?fields=user_id,username,account_type&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
-      if (!['BUSINESS', 'MEDIA_CREATOR'].includes(me.account_type)) { await setStatus(id, 'permission_incomplete', `@${me.username} is a ${me.account_type} account. Convert it to a Professional (Business or Creator) account in the Instagram app.`); return loadIntegration(id); }
+      if (!c.secrets.appSecret) { await setStatus(id, 'configuration_required', 'Meta app secret is required (App settings → Basic).'); return loadIntegration(id); }
+      if (!c.secrets.accessToken) { await setStatus(id, 'configuration_required', c.publicConfig.appId ? 'Press "Connect Instagram account" to sign in with the Instagram Professional account.' : 'Paste the access token from Meta App → Use cases → Instagram API → "2. Generate access token".'); return loadIntegration(id); }
+      const tok = encodeURIComponent(c.secrets.accessToken);
+      let igId: string, username: string, accountType: string;
+      if (c.publicConfig.mode === 'unified') {
+        const acc = await meta(`${FB_GRAPH}/me/assigned_instagram_accounts?access_token=${tok}`);
+        const first = acc.data?.[0];
+        if (!first?.id) { await setStatus(id, 'permission_incomplete', 'The token has no Instagram account assigned. In Meta App → Instagram API → step 2, add the Instagram account (it must have the Instagram Tester role while the app is in Development) and generate the token again.'); return loadIntegration(id); }
+        const info = await meta(`${FB_GRAPH}/${first.id}?fields=username,followers_count,media_count&access_token=${tok}`);
+        igId = String(first.id); username = info.username ?? first.username ?? igId; accountType = 'PROFESSIONAL';
+      } else {
+        const me = await meta(`${IG_GRAPH}/me?fields=user_id,username,account_type&access_token=${tok}`);
+        if (!['BUSINESS', 'MEDIA_CREATOR'].includes(me.account_type)) { await setStatus(id, 'permission_incomplete', `@${me.username} is a ${me.account_type} account. Convert it to a Professional (Business or Creator) account in the Instagram app.`); return loadIntegration(id); }
+        igId = String(me.user_id); username = me.username; accountType = me.account_type;
+      }
+      const H = igHost(c);
       const caps: Record<string, boolean> = {};
       const tryCap = async (k: string, url: string) => { try { await meta(url); caps[k] = true; } catch { caps[k] = false; } };
-      await tryCap('publish', `${IG_GRAPH}/${me.user_id}/content_publishing_limit?access_token=${encodeURIComponent(c.secrets.accessToken)}`);
-      await tryCap('messages', `${IG_GRAPH}/${me.user_id}/conversations?platform=instagram&limit=1&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
-      await tryCap('insights', `${IG_GRAPH}/${me.user_id}/insights?metric=reach&period=day&metric_type=total_value&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
+      await tryCap('publish', `${H}/${igId}/content_publishing_limit?access_token=${tok}`);
+      await tryCap('messages', `${H}/${igId}/conversations?platform=instagram&limit=1&access_token=${tok}`);
+      await tryCap('insights', `${H}/${igId}/insights?metric=reach&period=day&metric_type=total_value&access_token=${tok}`);
+      if (c.publicConfig.mode === 'unified' && c.publicConfig.webhookVerifiedAt) {
+        // Unified Login: the account must be subscribed to the app's webhook fields.
+        try { await meta(`${FB_GRAPH}/${igId}/subscribed_apps?subscribed_fields=messages,comments&access_token=${tok}`, { method: 'POST' }); caps.webhook = true; } catch { caps.webhook = false; }
+      }
       const lacking = Object.entries(caps).filter(([, v]) => !v).map(([k]) => k);
       const exp = c.publicConfig.tokenExpiresAt ? new Date(c.publicConfig.tokenExpiresAt) : null;
       await recordOp(id, 'read account + permissions', true);
-      await setStatus(id, lacking.length ? 'permission_incomplete' : 'connected', `@${me.username} (${me.account_type})${lacking.length ? ` · not granted: ${lacking.join(', ')}` : ' · publish, messages and insights available'}${exp ? ` · token valid until ${exp.toISOString().slice(0, 10)}` : ''}`, { username: me.username, igUserId: me.user_id, capabilities: caps });
+      await setStatus(id, lacking.length ? 'permission_incomplete' : 'connected', `@${username} (${accountType}, ${c.publicConfig.mode === 'unified' ? 'Unified Login' : 'Instagram Login'})${lacking.length ? ` · not granted: ${lacking.join(', ')}` : ' · publish, messages and insights available'}${exp ? ` · token valid until ${exp.toISOString().slice(0, 10)}` : ''}`, { username, igUserId: igId, capabilities: caps });
     } else if (id === 'msgraph') {
       if (!c.publicConfig.clientId || !c.secrets.clientSecret) { await setStatus(id, 'configuration_required', 'Client ID and client secret are required.'); return loadIntegration(id); }
       if (!c.secrets.refreshToken) { await setStatus(id, 'configuration_required', 'Press "Connect Microsoft account" to sign in.'); return loadIntegration(id); }
@@ -224,7 +245,7 @@ export async function oauthFinish(id: 'instagram' | 'msgraph', code: string, sta
     const short = await meta('https://api.instagram.com/oauth/access_token', { method: 'POST', body: form });
     const long = await meta(`https://graph.instagram.com/access_token?grant_type=ig_exchange_token&client_secret=${encodeURIComponent(c.secrets.appSecret)}&access_token=${encodeURIComponent(short.access_token)}`);
     await saveSecrets(id, { accessToken: long.access_token });
-    await savePublic(id, { oauthState: null, tokenExpiresAt: new Date(Date.now() + Number(long.expires_in ?? 5184000) * 1000).toISOString(), grantedPermissions: short.permissions ?? null });
+    await savePublic(id, { mode: 'instagram', oauthState: null, tokenExpiresAt: new Date(Date.now() + Number(long.expires_in ?? 5184000) * 1000).toISOString(), grantedPermissions: short.permissions ?? null });
   } else {
     const tenant = c.publicConfig.tenant || 'common';
     const form = new URLSearchParams({ client_id: c.publicConfig.clientId, client_secret: c.secrets.clientSecret, grant_type: 'authorization_code', redirect_uri: oauthCallbackUrl('msgraph'), code, scope: 'offline_access User.Read Files.ReadWrite' });
@@ -241,7 +262,7 @@ export async function oauthFinish(id: 'instagram' | 'msgraph', code: string, sta
 /** Instagram long-lived tokens last 60 days; refresh when older than 7 days (called from housekeeping). */
 export async function refreshInstagramToken() {
   const c = await loadIntegration('instagram');
-  if (!c.secrets.accessToken || !c.publicConfig.tokenExpiresAt) return;
+  if (!c.secrets.accessToken || !c.publicConfig.tokenExpiresAt || c.publicConfig.mode === 'unified') return;
   const left = new Date(c.publicConfig.tokenExpiresAt).getTime() - Date.now();
   if (left > 50 * 86400000) return;
   try {
@@ -310,7 +331,7 @@ export async function safeTest(id: IntegrationId, memberId: string): Promise<str
       return `WhatsApp accepted the test message (${msgId}). Delivery status will appear when Meta reports it.`;
     }
     if (id === 'instagram') {
-      const r = await meta(`${IG_GRAPH}/me/media?fields=id,permalink,timestamp&limit=1&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
+      const r = await meta(`${igHost(c)}/${c.publicConfig.mode === 'unified' ? c.publicConfig.igUserId : 'me'}/media?fields=id,permalink,timestamp&limit=1&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
       await recordOp(id, 'list media', true); await markVerified(id, 'read media list through the Instagram API');
       return `Instagram API answered: ${r.data?.length ? `latest post ${r.data[0].permalink}` : 'no posts yet'}.`;
     }

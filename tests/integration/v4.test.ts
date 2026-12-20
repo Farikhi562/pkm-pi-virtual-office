@@ -67,6 +67,14 @@ globalThis.fetch = (async (url: any, init?: any) => {
     if (u.endsWith('/search')) return new Response(JSON.stringify({ results: [{ title: 'Harga kemasan kertas 2026', url: 'https://contoh.example/harga', content: 'Harga kemasan kertas rata-rata Rp2.500 per buah.' }, { title: 'Panduan PKM', url: 'https://contoh.example/pkm', content: 'PKM-PI adalah program ...' }] }), { headers: { 'content-type': 'application/json' } });
     return new Response(JSON.stringify({ results: [{ url: 'https://contoh.example/harga', title: 'Harga kemasan kertas 2026', raw_content: 'Isi lengkap halaman: harga kemasan kertas Rp2.500.' }] }), { headers: { 'content-type': 'application/json' } });
   }
+  if (u.startsWith('https://graph.facebook.com/v27.0/')) {
+    calls.push(`fb ${init?.method ?? 'GET'} ${u.split('?')[0].replace('https://graph.facebook.com/v27.0', '')}`);
+    const j = (o: any) => new Response(JSON.stringify(o), { headers: { 'content-type': 'application/json' } });
+    if (u.includes('/me/assigned_instagram_accounts')) return j({ data: [{ id: '17841400000000001', username: 'pkmpi.team' }] });
+    if (u.includes('/17841400000000001/media?')) return j({ data: [{ id: 'm1', permalink: 'https://www.instagram.com/p/abc/' }] });
+    if (u.includes('/17841400000000001?')) return j({ username: 'pkmpi.team', followers_count: 12, media_count: 3 });
+    return j({ data: [] });
+  }
   if (u.includes('.wikipedia.org/w/api.php')) { calls.push('wikipedia'); return new Response(JSON.stringify({ query: { search: [{ title: 'Program Kreativitas Mahasiswa', snippet: 'Program <b>Kreativitas</b> Mahasiswa', timestamp: '2026-01-01' }] } }), { headers: { 'content-type': 'application/json' } }); }
   if (u.startsWith('https://login.microsoftonline.com/')) return new Response(JSON.stringify({ access_token: 'at', refresh_token: 'rt' }), { headers: { 'content-type': 'application/json' } });
   if (u.startsWith('https://graph.microsoft.com/')) {
@@ -360,6 +368,19 @@ describe('Integration Health Center', () => {
     expect(c.status).toBe('verified');                      // proof is kept until credentials change
     await M.integ.configureIntegration(leader, 'telegram', { botToken: '456:NEW' });
     expect((await M.integ.loadIntegration('telegram')).status).toBe('connected_unverified');
+  });
+  it('Instagram Unified Login (new Meta apps): pasted system-user token → account found on graph.facebook.com → safe test', async () => {
+    await M.integ.configureIntegration(leader, 'instagram', { accessToken: 'EAAG-test', appSecret: 'meta-secret' });
+    let c = await M.integ.loadIntegration('instagram');
+    expect(c.publicConfig.mode).toBe('unified');
+    expect(c.publicConfig.igUserId).toBe('17841400000000001');
+    expect(c.status).toBe('connected_unverified');
+    expect(c.statusDetail).toMatch(/@pkmpi\.team .*Unified Login/);
+    expect(calls).toContain('fb GET /me/assigned_instagram_accounts');
+    const msg = await M.integ.safeTest('instagram', 'fauzan');
+    expect(msg).toMatch(/instagram\.com\/p\/abc/);
+    c = await M.integ.loadIntegration('instagram');
+    expect(c.status).toBe('verified');
   });
   it('Meta error codes map to the right states', () => {
     expect(M.integ.metaStatus({ code: 190 })).toBe('token_expired');

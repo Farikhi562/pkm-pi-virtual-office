@@ -1,12 +1,12 @@
 /**
- * Instagram API with Instagram Login (official). Publishing: container → status check → media_publish → read back permalink.
+ * Instagram API (official) — Unified Login (graph.facebook.com, new apps) or Instagram Login (graph.instagram.com, older apps). Publishing: container → status check → media_publish → read back permalink.
  * A post is only marked published after the API returned the media id AND its permalink could be read back.
  * Messages/comments: received by webhook, replies are drafted and sent only after approval, within Meta's 24-hour window.
  */
 import { createHmac } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '@/db';
-import { IG_GRAPH, isUp, loadIntegration, meta, savePublic, verifyMetaSignature } from './integrations';
+import { igHost, isUp, loadIntegration, meta, savePublic, verifyMetaSignature } from './integrations';
 import { onExternalInbound, recordMessage, upsertConversation, type Conversation } from './hub';
 import { appSecret, appUrl } from '@/lib/runtime';
 import { createApproval, UserError } from '@/lib/services/core';
@@ -55,7 +55,7 @@ export async function publishApproved(contentId: number, decidedBy: string) {
   if (!c) throw new Error('Content not found.');
   if (c.publishedUrl) return `Already published: ${c.publishedUrl}`;
   const integ = await loadIntegration('instagram');
-  const token = integ.secrets.accessToken; const user = integ.publicConfig.igUserId;
+  const token = integ.secrets.accessToken; const user = integ.publicConfig.igUserId; const IG_GRAPH = igHost(integ);
   if (!token || !user) throw new Error('Instagram is not connected.');
   const q = (o: Record<string, string>) => new URLSearchParams({ ...o, access_token: token });
   const container = c.externalMediaId?.startsWith('container:') ? c.externalMediaId.slice(10) : (await meta(`${IG_GRAPH}/${user}/media`, { method: 'POST', body: q({ image_url: signedMediaUrl(c.mediaArtifactId!, 1800), caption: c.caption }) })).id;
@@ -76,7 +76,7 @@ export async function publishApproved(contentId: number, decidedBy: string) {
 
 export async function fetchInsights() {
   const integ = await loadIntegration('instagram');
-  const token = integ.secrets.accessToken; const user = integ.publicConfig.igUserId;
+  const token = integ.secrets.accessToken; const user = integ.publicConfig.igUserId; const IG_GRAPH = igHost(integ);
   if (!token || !user) throw new UserError('Instagram is not connected.');
   const r = await meta(`${IG_GRAPH}/${user}/insights?metric=reach,accounts_engaged,total_interactions,profile_views&period=day&metric_type=total_value&access_token=${encodeURIComponent(token)}`);
   const acc = await meta(`${IG_GRAPH}/${user}?fields=followers_count,media_count&access_token=${encodeURIComponent(token)}`);
@@ -108,7 +108,7 @@ export async function handleInstagramPayload(body: any) {
 
 export async function instagramSendDm(conv: Conversation, text: string) {
   const integ = await loadIntegration('instagram');
-  const token = integ.secrets.accessToken; const user = integ.publicConfig.igUserId;
+  const token = integ.secrets.accessToken; const user = integ.publicConfig.igUserId; const IG_GRAPH = igHost(integ);
   if (!token || !user) throw new Error('Instagram is not connected.');
   if (conv.externalThreadId.startsWith('comment:')) {
     const r = await meta(`${IG_GRAPH}/${conv.externalThreadId.slice(8)}/replies`, { method: 'POST', body: new URLSearchParams({ message: text, access_token: token }) });
