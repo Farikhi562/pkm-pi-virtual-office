@@ -34,20 +34,44 @@ export async function instagramVerify(mode: string | null, token: string | null,
 export async function instagramSignatureOk(raw: string, header: string | null) { const c = await loadIntegration('instagram'); return verifyMetaSignature(raw, header, c.secrets.appSecret); }
 
 // ---------------- publishing ----------------
+const mediaIdsOf = (c: { mediaArtifactId: number | null; mediaArtifactIds: number[] | null }) => (c.mediaArtifactIds?.length ? c.mediaArtifactIds : c.mediaArtifactId ? [c.mediaArtifactId] : []);
+/** What the Instagram API will receive for a content item. Throws a plain-language error when the media does not fit the format. */
+async function planMedia(c: typeof schema.socialContents.$inferSelect) {
+  const ids = mediaIdsOf(c);
+  if (!ids.length) throw new UserError('Attach media first — the Instagram API cannot publish a caption without an image or video.');
+  const rows = await Promise.all(ids.map(async (id) => { const [a] = await db.select().from(schema.artifacts).where(eq(schema.artifacts.id, id)); if (!a) throw new UserError(`ART-${id} no longer exists.`); return a; }));
+  const unverified = rows.filter((r) => (r.meta as any)?.aiGenerated && !r.verified);
+  if (unverified.length) throw new UserError(`AI-generated media ${unverified.map((r) => `ART-${r.id}`).join(', ')} has not passed verification (media.verify) — it cannot be published.`);
+  if (c.format === 'reel') { if (!(rows.length === 1 && rows[0].kind === 'mp4')) throw new UserError('A Reel needs one MP4 video (H.264, 1080x1920).'); return { type: 'REELS' as const, rows }; }
+  if (c.format === 'carousel') { if (!(rows.length >= 2 && rows.length <= 10 && rows.every((r) => r.kind === 'jpg'))) throw new UserError('A carousel needs 2–10 JPEG images.'); return { type: 'CAROUSEL' as const, rows }; }
+  if (c.format === 'post') { if (!(rows.length === 1 && rows[0].kind === 'jpg')) throw new UserError('The Instagram API accepts JPEG images for feed posts. Attach a .jpg file.'); return { type: 'IMAGE' as const, rows }; }
+  throw new UserError(`Format "${c.format}" cannot be published through the API here (post, reel and carousel can).`);
+}
+
 export async function requestPublish(actor: Actor, contentId: number) {
   const [c] = await db.select().from(schema.socialContents).where(eq(schema.socialContents.id, contentId));
   if (!c) throw new UserError('Content not found.');
   if (c.platform !== 'instagram') throw new UserError('Only Instagram posts can be published through the API here.');
-  if (!c.mediaArtifactId) throw new UserError('Attach an image (JPEG) first — the Instagram API cannot publish a caption without media.');
   if (c.publishedUrl) throw new UserError('Already published.');
-  const [img] = await db.select().from(schema.artifacts).where(eq(schema.artifacts.id, c.mediaArtifactId));
-  if (!img || img.kind !== 'jpg') throw new UserError('The Instagram API accepts JPEG images for feed posts. Attach a .jpg file.');
+  const plan = await planMedia(c);
   const integ = await loadIntegration('instagram');
   if (!isUp(integ.status) || !integ.publicConfig.capabilities?.publish) throw new UserError('Instagram is not connected with publishing permission. Check the Integrations page.');
-  const ap = await createApproval({ agentId: 'operations', jobId: null, requestedBy: `member:${actor.id}`, domain: 'social', actionType: 'ig_publish', summary: `Publish to Instagram @${integ.publicConfig.username}: "${c.title}" — ${c.caption.slice(0, 120)}`, payload: { contentId } });
+  const ap = await createApproval({ agentId: 'operations', jobId: null, requestedBy: `member:${actor.id}`, domain: 'social', actionType: 'ig_publish', summary: `Publish to Instagram @${integ.publicConfig.username} (${plan.type === 'REELS' ? 'Reel' : plan.type === 'CAROUSEL' ? `carousel ${plan.rows.length} images` : 'post'}): \"${c.title}\" — ${c.caption.slice(0, 120)}`, payload: { contentId } });
   await db.update(schema.socialContents).set({ status: 'review' }).where(eq(schema.socialContents.id, contentId));
-  await logActivity('member', actor.id, 'social.publish_request', `#${contentId} → approval #${ap.id}`);
+  await logActivity('member', actor.id, 'social.publish_request', `#${contentId} (${plan.type}) → approval #${ap.id}`);
   return ap;
+}
+
+/** Polls a media container until Instagram says FINISHED. Videos take longer; a timeout keeps the container id so a retry resumes instead of re-uploading. */
+async function waitFinished(host: string, token: string, container: string, video: boolean) {
+  const tries = video ? Number(process.env.IG_VIDEO_POLL_TRIES ?? 36) : 10; const ms = video ? Number(process.env.IG_VIDEO_POLL_MS ?? 5000) : Number(process.env.IG_IMAGE_POLL_MS ?? 3000);
+  for (let i = 0; i < tries; i++) {
+    const st = await meta(`${host}/${container}?fields=status_code,status&access_token=${encodeURIComponent(token)}`);
+    if (st.status_code === 'FINISHED') return;
+    if (st.status_code === 'ERROR' || st.status_code === 'EXPIRED') throw new Error(`Instagram could not process the media: ${st.status ?? st.status_code}`);
+    await new Promise((r) => setTimeout(r, ms));
+  }
+  throw new Error(`Instagram is still processing the ${video ? 'video' : 'media'}. Approve again in a minute — the upload is kept and will resume.`);
 }
 
 export async function publishApproved(contentId: number, decidedBy: string) {
@@ -57,15 +81,24 @@ export async function publishApproved(contentId: number, decidedBy: string) {
   const integ = await loadIntegration('instagram');
   const token = integ.secrets.accessToken; const user = integ.publicConfig.igUserId; const IG_GRAPH = igHost(integ);
   if (!token || !user) throw new Error('Instagram is not connected.');
+  const plan = await planMedia(c);
   const q = (o: Record<string, string>) => new URLSearchParams({ ...o, access_token: token });
-  const container = c.externalMediaId?.startsWith('container:') ? c.externalMediaId.slice(10) : (await meta(`${IG_GRAPH}/${user}/media`, { method: 'POST', body: q({ image_url: signedMediaUrl(c.mediaArtifactId!, 1800), caption: c.caption }) })).id;
-  await db.update(schema.socialContents).set({ externalMediaId: `container:${container}` }).where(eq(schema.socialContents.id, contentId));
-  for (let i = 0; i < 10; i++) {
-    const st = await meta(`${IG_GRAPH}/${container}?fields=status_code,status&access_token=${encodeURIComponent(token)}`);
-    if (st.status_code === 'FINISHED') break;
-    if (st.status_code === 'ERROR' || st.status_code === 'EXPIRED') throw new Error(`Instagram could not process the media: ${st.status ?? st.status_code}`);
-    await new Promise((r) => setTimeout(r, 3000));
+  let container: string;
+  if (c.externalMediaId?.startsWith('container:')) container = c.externalMediaId.slice(10);
+  else {
+    if (plan.type === 'IMAGE') container = (await meta(`${IG_GRAPH}/${user}/media`, { method: 'POST', body: q({ image_url: signedMediaUrl(plan.rows[0].id, 1800), caption: c.caption }) })).id;
+    else if (plan.type === 'REELS') container = (await meta(`${IG_GRAPH}/${user}/media`, { method: 'POST', body: q({ media_type: 'REELS', video_url: signedMediaUrl(plan.rows[0].id, 3600), caption: c.caption, share_to_feed: 'true' }) })).id;
+    else {
+      const kids: string[] = [];
+      for (const r of plan.rows) {
+        const kid = (await meta(`${IG_GRAPH}/${user}/media`, { method: 'POST', body: q({ image_url: signedMediaUrl(r.id, 3600), is_carousel_item: 'true' }) })).id as string;
+        await waitFinished(IG_GRAPH, token, kid, false); kids.push(kid);
+      }
+      container = (await meta(`${IG_GRAPH}/${user}/media`, { method: 'POST', body: q({ media_type: 'CAROUSEL', children: kids.join(','), caption: c.caption }) })).id;
+    }
+    await db.update(schema.socialContents).set({ externalMediaId: `container:${container}` }).where(eq(schema.socialContents.id, contentId));
   }
+  await waitFinished(IG_GRAPH, token, container, plan.type === 'REELS');
   const pub = await meta(`${IG_GRAPH}/${user}/media_publish`, { method: 'POST', body: q({ creation_id: container }) });
   const info = await meta(`${IG_GRAPH}/${pub.id}?fields=permalink,timestamp&access_token=${encodeURIComponent(token)}`);
   if (!info.permalink) throw new Error('Instagram returned a media id but no permalink; not marking as published.');

@@ -439,7 +439,7 @@ async function verifyExecution(ex: Execution) {
   const files = await db.select().from(schema.artifacts).where(eq(schema.artifacts.executionId, ex.id));
   for (const f of files) {
     if (f.verified) continue;
-    const t = f.kind === 'xlsx' ? TOOLS['spreadsheet.verify'] : f.kind === 'docx' || f.kind === 'md' || f.kind === 'pdf' ? TOOLS['document.verify'] : null;
+    const t = f.kind === 'xlsx' ? TOOLS['spreadsheet.verify'] : f.kind === 'jpg' || f.kind === 'mp4' ? TOOLS['media.verify'] : f.kind === 'docx' || f.kind === 'md' || f.kind === 'pdf' ? TOOLS['document.verify'] : null;
     if (!t) continue;
     const r = await t.run({ artifactId: f.id }, { executionId: ex.id, agentId: ex.agentId, requestedBy: ex.requestedBy, stepKey: 'verify', idempotencyKey: `exec:${ex.id}:verify:${f.id}`, memory: ex.memory, instruction: ex.instruction });
     if (!r.output?.ok) problems.push(r.summary);

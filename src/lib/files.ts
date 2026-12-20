@@ -11,7 +11,7 @@ import { db, schema } from '@/db';
 import { UserError } from './services/core';
 import { logActivity } from './audit';
 
-export type FileKind = 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'zip' | 'doc' | 'xls' | 'csv' | 'txt' | 'md' | 'png' | 'jpg' | 'webp' | 'json';
+export type FileKind = 'pdf' | 'docx' | 'xlsx' | 'pptx' | 'zip' | 'doc' | 'xls' | 'csv' | 'txt' | 'md' | 'png' | 'jpg' | 'webp' | 'json' | 'mp4';
 export const MIME: Record<FileKind, string> = {
   pdf: 'application/pdf',
   docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
@@ -19,7 +19,7 @@ export const MIME: Record<FileKind, string> = {
   pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
   zip: 'application/zip', doc: 'application/msword', xls: 'application/vnd.ms-excel',
   csv: 'text/csv', txt: 'text/plain', md: 'text/markdown', json: 'application/json',
-  png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp',
+  png: 'image/png', jpg: 'image/jpeg', webp: 'image/webp', mp4: 'video/mp4',
 };
 export type Artifact = typeof schema.artifacts.$inferSelect;
 
@@ -40,6 +40,7 @@ export function detectKind(buf: Uint8Array, name = ''): FileKind | null {
   if (b[0] === 0x89 && b.subarray(1, 4).toString() === 'PNG') return 'png';
   if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'jpg';
   if (b.subarray(0, 4).toString() === 'RIFF' && b.subarray(8, 12).toString() === 'WEBP') return 'webp';
+  if (b.length > 12 && b.subarray(4, 8).toString() === 'ftyp') return 'mp4';   // ISO base media (MP4) for Reels
   if (b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0) return ext === 'xls' ? 'xls' : 'doc';   // legacy Office (CFB)
   if (b[0] === 0x50 && b[1] === 0x4b) {
     const head = b.subarray(0, Math.min(b.length, 64 * 1024)).toString('latin1');

@@ -239,6 +239,28 @@ export async function markNotificationsRead() {
   revalidatePath('/notifications');
 }
 
+// ---------------- AI image service for Instagram media (Cloudflare Workers AI, free plan) ----------------
+export async function imageGenSettingsAction(_: ActionState, fd: FormData) {
+  return run(async () => {
+    const me = await requireMember(); assertCan(me, 'provider.manage');
+    const { saveImageGenSettings, generateAiBackground, imageGenStatus } = await import('@/lib/media/imagegen');
+    const op = String(fd.get('op') ?? 'save');
+    if (op === 'test') {
+      try { const r = await generateAiBackground('calm blue gradient with soft geometric shapes'); revalidatePath('/settings/providers'); return `Works: ${r.model} returned an image (${Math.round(r.bytes.byteLength / 1024)} kB). It counted as 1 of today's AI images.`; }
+      catch (e: any) { revalidatePath('/settings/providers'); throw new core.UserError(`Test failed: ${e.message}`); }
+    }
+    const token = String(fd.get('apiToken') ?? '').trim(); const remove = fd.get('removeToken') === 'on';
+    const accountId = String(fd.get('accountId') ?? '').trim();
+    const limit = Number(fd.get('dailyLimit') ?? 0);
+    try { await saveImageGenSettings({ enabled: fd.get('enabled') === 'on', ...(accountId ? { accountId } : {}), ...(remove ? { apiToken: null } : token ? { apiToken: token } : {}), ...(limit ? { dailyLimit: limit } : {}) }); }
+    catch (e: any) { throw new core.UserError(e.message); }
+    await logActivity('member', me.id, 'imagegen.configure', `AI image service ${fd.get('enabled') === 'on' ? 'on' : 'off'}${accountId ? ', Account ID updated' : ''}${token ? ', API token updated (value not logged)' : remove ? ', API token removed' : ''}`);
+    revalidatePath('/settings/providers');
+    const st = await imageGenStatus();
+    return st.configured ? 'Saved. Credentials are stored encrypted.' : 'Saved. Add both Account ID and API token to turn AI images on; until then agents use the canvas templates.';
+  });
+}
+
 // ---------------- Internet search (free Tavily API) ----------------
 export async function webSearchSettingsAction(_: ActionState, fd: FormData) {
   return run(async () => {

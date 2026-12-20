@@ -259,7 +259,8 @@ export const socialContents = pgTable('social_contents', {
   status: text().notNull().default('idea'),      // idea draft review approved published
   scheduledAt: date({ mode: 'string' }),
   publishedUrl: text(),
-  mediaArtifactId: integer(),                    // 3.0: image attached for official-API publishing
+  mediaArtifactId: integer(),                    // 3.0: image attached for official-API publishing (5.0: also an MP4 for Reels)
+  mediaArtifactIds: jsonb().$type<number[]>(),   // 5.0: ordered images of a carousel (2-10)
   externalMediaId: text(),                       // id returned by the Instagram API after publishing
   publishedAt: timestamp({ withTimezone: true }),
   approvedBy: text(),

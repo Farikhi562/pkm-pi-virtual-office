@@ -1,3 +1,5 @@
+import { inArray } from 'drizzle-orm';
+import { db, schema } from '@/db';
 import { requireMember } from '@/lib/auth';
 import { can } from '@/lib/rbac';
 import { listSocial, SOCIAL_STATUSES } from '@/lib/services/domains';
@@ -18,6 +20,10 @@ function creator(by: string | null) {
 export default async function SocialPage({ searchParams }: { searchParams: Promise<{ month?: string }> }) {
   const me = await requireMember();
   const items = await listSocial();
+  const idsOf = (c: (typeof items)[number]) => (c.mediaArtifactIds?.length ? c.mediaArtifactIds : c.mediaArtifactId ? [c.mediaArtifactId] : []);
+  const allIds = [...new Set(items.flatMap(idsOf))];
+  const arts = allIds.length ? await db.select({ id: schema.artifacts.id, kind: schema.artifacts.kind, verified: schema.artifacts.verified, meta: schema.artifacts.meta }).from(schema.artifacts).where(inArray(schema.artifacts.id, allIds)) : [];
+  const artOf = new Map(arts.map((a) => [a.id, a]));
   const month = (await searchParams).month ?? new Date().toISOString().slice(0, 7);
   const [y, mo] = month.split('-').map(Number);
   const first = new Date(y, mo - 1, 1); const days = new Date(y, mo, 0).getDate(); const lead = (first.getDay() + 6) % 7;
@@ -50,14 +56,21 @@ export default async function SocialPage({ searchParams }: { searchParams: Promi
         </Card> : <Card><p className="text-sm text-white/50">Social content is managed by Operations.</p></Card>}
         <Card title="Content pipeline" className="xl:col-span-2">
           {items.length ? <div className="overflow-x-auto"><table className="tbl"><thead><tr><th>#</th><th>Title</th><th>Platform</th><th>Date</th><th>Status</th><th>Caption</th><th>Change status</th></tr></thead>
-            <tbody>{items.map((c) => <tr key={c.id}><td>{c.id}</td><td>{c.title}<div className="text-xs text-white/40">{creator(c.createdBy)}</div></td><td>{c.platform}/{c.format}</td><td>{fmtDate(c.scheduledAt)}</td><td><Badge>{c.status}</Badge>{c.publishedUrl && <a className="ml-1 text-xs text-sky-300" href={c.publishedUrl} target="_blank" rel="noreferrer">link</a>}</td>
+            <tbody>{items.map((c) => <tr key={c.id}><td>{c.id}</td><td>{c.title}<div className="text-xs text-white/40">{creator(c.createdBy)}</div>
+                {idsOf(c).length > 0 && <div className="mt-2 flex max-w-[260px] flex-wrap gap-1">
+                  {idsOf(c).map((id) => { const a = artOf.get(id); const src = `/api/artifacts/${id}?inline=1`;
+                    return a?.kind === 'mp4'
+                      ? <video key={id} src={src} controls preload="metadata" playsInline className="h-44 rounded border border-white/10" />
+                      // eslint-disable-next-line @next/next/no-img-element
+                      : <a key={id} href={src} target="_blank" rel="noreferrer"><img src={src} alt={`ART-${id}`} loading="lazy" className="h-24 rounded border border-white/10" /></a>; })}
+                  <div className="w-full text-[10px] text-white/50">{idsOf(c).map((id) => artOf.get(id)).some((a) => (a?.meta as any)?.aiGenerated) && <Badge>AI-generated</Badge>} {idsOf(c).map((id) => artOf.get(id)).every((a) => a?.verified) ? 'file verified' : 'not verified (manual upload)'}{c.mediaArtifactIds?.length ? ` · carousel ${c.mediaArtifactIds.length}` : ''}</div>
+                </div>}</td><td>{c.platform}/{c.format}</td><td>{fmtDate(c.scheduledAt)}</td><td><Badge>{c.status}</Badge>{c.publishedUrl && <a className="ml-1 text-xs text-sky-300" href={c.publishedUrl} target="_blank" rel="noreferrer">link</a>}</td>
               <td className="max-w-[280px] whitespace-pre-wrap text-xs text-white/65">{c.caption}</td>
               <td>{w && <ActionForm action={socialStatusAction} resetOnSuccess={false} className="flex flex-col gap-1"><input type="hidden" name="id" value={c.id} />
                 <select className="input py-1 text-xs" name="status" defaultValue={c.status}>{SOCIAL_STATUSES.filter((s) => approve || !['approved', 'published'].includes(s)).map((s) => <option key={s}>{s}</option>)}</select>
                 <input className="input py-1 text-xs" name="url" placeholder="Published URL" defaultValue={c.publishedUrl ?? ''} /><button className="text-left text-xs text-sky-300">save</button></ActionForm>}
                 {w && c.platform === 'instagram' && !c.publishedUrl && <div className="mt-2 space-y-1 border-t border-white/10 pt-2">
-                  {c.mediaArtifactId ? <a className="block text-[11px] text-sky-300" href={`/api/artifacts/${c.mediaArtifactId}?inline=1`} target="_blank">🖼 image ART-{c.mediaArtifactId}</a> : null}
-                  <ActionForm action={socialMediaAction} className="flex flex-col gap-1"><input type="hidden" name="contentId" value={c.id} /><input type="hidden" name="op" value="attach" /><input type="file" name="file" accept=".jpg,.jpeg" className="text-[10px]" required /><button className="text-left text-xs text-sky-300">attach JPEG</button></ActionForm>
+                                    <ActionForm action={socialMediaAction} className="flex flex-col gap-1"><input type="hidden" name="contentId" value={c.id} /><input type="hidden" name="op" value="attach" /><input type="file" name="file" accept=".jpg,.jpeg" className="text-[10px]" required /><button className="text-left text-xs text-sky-300">attach JPEG</button></ActionForm>
                   {c.mediaArtifactId ? <ActionForm action={socialMediaAction}><input type="hidden" name="contentId" value={c.id} /><input type="hidden" name="op" value="publish" /><button className="text-left text-xs text-amber-300">request publish via API</button></ActionForm> : null}
                 </div>}</td></tr>)}</tbody></table></div> : <Empty>No content yet.</Empty>}
         </Card>

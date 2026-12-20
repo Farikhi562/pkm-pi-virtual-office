@@ -9,8 +9,9 @@ import { PROVIDERS } from '@/lib/llm/manager';
 import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Field, PageHeader } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
-import { healthCheckAction, saveProviderAction, webSearchSettingsAction } from '../../actions';
+import { healthCheckAction, imageGenSettingsAction, saveProviderAction, webSearchSettingsAction } from '../../actions';
 import { webStatus } from '@/lib/web/search';
+import { imageGenStatus } from '@/lib/media/imagegen';
 import { fmtDateTime } from '@/lib/util';
 
 export const dynamic = 'force-dynamic';
@@ -25,7 +26,7 @@ const HELP: Record<string, React.ReactNode> = {
 export default async function ProvidersPage({ searchParams }: { searchParams: Promise<{ welcome?: string }> }) {
   const me = await requireMember();
   const admin = can(me, 'provider.manage');
-  const [rows, events, ready, web] = await Promise.all([db.select().from(schema.providerConfigs), recentProviderEvents(40), anyProviderReady(), webStatus()]);
+  const [rows, events, ready, web, img] = await Promise.all([db.select().from(schema.providerConfigs), recentProviderEvents(40), anyProviderReady(), webStatus(), imageGenStatus()]);
   const ram = Math.round(os.totalmem() / 1024 ** 3);
   const rec = ram <= 8 ? 'llama3.2:3b or qwen2.5:3b (light: llama3.2:1b)' : ram <= 16 ? 'llama3.1:8b or qwen2.5:7b (light: llama3.2:3b)' : 'qwen2.5:14b or llama3.1:8b (light: llama3.2:3b)';
   const welcome = (await searchParams).welcome;
@@ -45,6 +46,21 @@ export default async function ProvidersPage({ searchParams }: { searchParams: Pr
             <Submit>Save</Submit>
           </ActionForm>
           <ActionForm action={webSearchSettingsAction} resetOnSuccess={false}><input type="hidden" name="op" value="test" /><button className="btn-ghost">Test search</button></ActionForm>
+        </div>}
+      </Card>
+      <Card title={<span className="flex items-center gap-2">AI images for Instagram <Badge tone={img.configured && img.enabled ? 'green' : 'gray'}>{img.configured && img.enabled ? 'on' : 'templates only'}</Badge></span>} className="mb-4">
+        <p className="text-sm text-white/70">Raka and Lumi can make Instagram images and Reels (<b>media.image</b>, <b>media.carousel</b>, <b>media.video</b>). Without this card they use the built-in canvas templates, which always work. With a free <b>Cloudflare Workers AI</b> account (official API, free allowance of 10,000 Neurons/day, no credit card) the images also get an AI-painted abstract background. Create an API token with the <i>Workers AI</i> permission, then paste the Account ID and token here — they are stored encrypted and never shown again. <b>Never upgrade the Cloudflare account to Workers Paid</b>; the daily cap below keeps usage far under the free allowance. Everything made this way is marked “AI-generated”, and nothing is posted without approval.</p>
+        <p className="mt-2 text-xs text-white/50">Account {img.accountId ?? '— not set'} · token {img.token ?? '— not set'} · today {img.used}/{img.limit} AI images{img.lastOk ? ` · last success ${fmtDateTime(img.lastOk)}` : ''}{img.lastError ? ` · last problem: ${img.lastError}` : ''}</p>
+        {admin && <div className="mt-3 flex flex-wrap items-end gap-3">
+          <ActionForm action={imageGenSettingsAction} className="flex flex-wrap items-end gap-2">
+            <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled" defaultChecked={img.enabled} /> enabled</label>
+            <Field label="Cloudflare Account ID"><input className="input" name="accountId" autoComplete="off" placeholder={img.accountId ?? '32 hex characters'} /></Field>
+            <Field label="API token (Workers AI)"><input className="input" name="apiToken" type="password" autoComplete="off" placeholder={img.token ? 'saved — leave empty to keep' : 'paste here (not in chat)'} /></Field>
+            <Field label="Max AI images / day"><input className="input w-24" name="dailyLimit" type="number" min={1} max={50} defaultValue={img.limit} /></Field>
+            {img.token && <label className="flex items-center gap-1 text-xs text-white/50"><input type="checkbox" name="removeToken" /> remove token</label>}
+            <Submit>Save</Submit>
+          </ActionForm>
+          <ActionForm action={imageGenSettingsAction} resetOnSuccess={false}><input type="hidden" name="op" value="test" /><button className="btn-ghost">Test AI image</button></ActionForm>
         </div>}
       </Card>
       {welcome && cloud && <Card className="mb-4 border-brand-400/40"><div className="font-semibold">Welcome! Setup step 2 of 3: connect a free AI provider</div>

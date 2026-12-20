@@ -20,6 +20,7 @@ import { diffRules, type Rule } from '@/lib/knowledge/extract';
 import { analyzeSheet, applyEdits, buildWorkbookEx, pivot, readWorkbook, toNumber, verifyWorkbook, type SheetSpec } from '@/lib/excel/workbook';
 import { addCharts, unsafeToEdit } from '@/lib/excel/charts';
 import { markdownToDocx, markdownToPdf } from './docx';
+import { MEDIA_TOOLS, resolveDraftMedia } from './mediaTools';
 
 export interface ToolCtx {
   executionId: number; agentId: string; requestedBy: string | null; stepKey: string; idempotencyKey: string;
@@ -611,17 +612,27 @@ const channelSend: ToolDef<{ memberId: string; text: string; filesFromSteps?: st
     return { output: { sent: true, channel, externalId: r.externalId }, summary: `Sent to ${i.memberId} on ${channel}${files.length ? ` with ${files.length} file(s)` : ''}` };
   },
 };
-const socialDraft: ToolDef<{ title: string; caption: string; format?: 'post' | 'reel' | 'story' | 'carousel'; scheduledAt?: string }> = {
+const socialDraft: ToolDef<{ title?: string; caption?: string; fromStep?: string; titleSuffix?: string; format?: 'post' | 'reel' | 'story' | 'carousel'; scheduledAt?: string; mediaArtifactId?: number; mediaArtifactIds?: number[]; mediaFromStep?: string }> = {
   name: 'social.draft', agents: ['operations', 'coordinator'],
-  description: 'Save an Instagram content draft (caption, format, optional date) in the Social Media module. Never publishes — publishing needs a person and approval. Write the caption only from the project data and the request: do not add years, competition stages (e.g. PIMNAS), ministry names, numbers or claims that are not in the data. Set scheduledAt ONLY if the team gave that date.',
-  example: { title: 'Kenalan dengan tim', caption: 'Halo! Kami tim PKM-PI … (isi dari data proyek) #PKMPI', format: 'post' },
-  schema: z.object({ title: z.string().min(3).max(150), caption: z.string().min(5).max(2200), format: z.enum(['post', 'reel', 'story', 'carousel']).optional(), scheduledAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }),
+  description: 'Save an Instagram content draft (caption, format, optional media) in the Social Media module. Give title + caption, or fromStep pointing at a social.compose step. Attach media with mediaFromStep (a media.image / media.carousel / media.video step) or mediaArtifactId(s): ONLY media that passed media.verify can be attached (format reel = one MP4, carousel = 2–10 JPEG, post = one JPEG). Never publishes — publishing needs a person and approval. Write the caption only from the project data and the request: do not add years, competition stages (e.g. PIMNAS), ministry names, numbers or claims that are not in the data. Set scheduledAt ONLY if the team gave that date.',
+  example: { fromStep: 's3', mediaFromStep: 's4', format: 'post' },
+  schema: z.object({ title: z.string().min(3).max(150).optional(), caption: z.string().min(5).max(2200).optional(), fromStep: z.string().optional(), titleSuffix: z.string().max(30).optional(), format: z.enum(['post', 'reel', 'story', 'carousel']).optional(), scheduledAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), mediaArtifactId: z.number().int().optional(), mediaArtifactIds: z.array(z.number().int()).max(10).optional(), mediaFromStep: z.string().optional() })
+    .superRefine((v, c) => { if (!v.fromStep && !(v.title && v.caption)) c.addIssue({ code: 'custom', message: 'title and caption are required (or fromStep pointing at a social.compose step)' }); }),
   run: async (i, ctx) => {
+    const comp = i.fromStep ? ctx.memory[i.fromStep] : null;
+    if (i.fromStep && !(comp?.title && comp?.caption)) throw new Error(`Step ${i.fromStep} has no title/caption to draft from.`);
+    const title = `${i.title ?? comp.title}${i.titleSuffix ?? ''}`.slice(0, 150); const caption = (i.caption ?? comp.caption) as string;
     // A date the team never gave is dropped (models tend to copy example dates).
     if (i.scheduledAt && !ctx.instruction.includes(i.scheduledAt) && !ctx.instruction.includes(i.scheduledAt.split('-').reverse().join('/'))) i = { ...i, scheduledAt: undefined };
-    const [dup] = await db.select().from(schema.socialContents).where(and(eq(schema.socialContents.title, i.title), eq(schema.socialContents.createdBy, `agent:${ctx.agentId}:${ctx.idempotencyKey}`)));
-    const row = dup ?? (await db.insert(schema.socialContents).values({ title: i.title, platform: 'instagram', format: i.format ?? 'post', caption: i.caption, status: 'draft', scheduledAt: i.scheduledAt ?? null, createdBy: `agent:${ctx.agentId}:${ctx.idempotencyKey}` }).returning())[0];
-    return { output: { contentId: row.id }, summary: `Instagram draft #${row.id} "${i.title}" saved for review` };
+    const mem = i.mediaFromStep ? ctx.memory[i.mediaFromStep] : null;
+    if (i.mediaFromStep && !(mem?.artifactIds?.length || mem?.artifactId)) throw new Error(`Step ${i.mediaFromStep} produced no media.`);
+    const ids: number[] = i.mediaArtifactIds ?? (i.mediaArtifactId ? [i.mediaArtifactId] : mem ? (mem.artifactIds ?? [mem.artifactId]) : []);
+    const media = await resolveDraftMedia(i.format, ids);
+    const by = `agent:${ctx.agentId}:${ctx.idempotencyKey}`;
+    const [dup] = await db.select().from(schema.socialContents).where(and(eq(schema.socialContents.title, title), eq(schema.socialContents.createdBy, by)));
+    const mediaCols = media.ids.length ? { mediaArtifactId: media.ids[0], mediaArtifactIds: media.ids.length > 1 ? media.ids : null } : {};
+    const row = dup ?? (await db.insert(schema.socialContents).values({ title, platform: 'instagram', format: media.format, caption, status: 'draft', scheduledAt: i.scheduledAt ?? null, createdBy: by, ...mediaCols }).returning())[0];
+    return { output: { contentId: row.id, format: media.format, mediaArtifactIds: media.ids }, summary: `Instagram draft #${row.id} \"${title}\" (${media.format}${media.ids.length ? `, media ${media.ids.map(artCode).join(' ')}` : ', caption only'}) saved for review` };
   },
 };
 const conversationDraft: ToolDef<{ conversationId: number }> = {
@@ -636,6 +647,7 @@ export const TOOLS: Record<string, ToolDef> = Object.fromEntries([
   knowledgeSearch, knowledgeRetrieve, knowledgeRules, knowledgeCompare, proposalRead, proposalReview, evidenceCoverage, evidenceList, taskList, taskCreate,
   projectReport, financeSummary, spreadsheetList, spreadsheetRead, spreadsheetAnalyze, spreadsheetCreate, spreadsheetVerify, spreadsheetSummarize, spreadsheetUpdate, spreadsheetImportPreview, spreadsheetImportCommit,
   documentWrite, documentCreate, documentVerify, agentDelegate, notifyMember, researchSearch, opsRead, opsFollowups, techRead, webSearchTool, webReadTool, teamNotes,
+  ...MEDIA_TOOLS,
 ].map((t) => [t.name, t as ToolDef]));
 
 export function registerTool(t: ToolDef) { TOOLS[t.name] = t; }
