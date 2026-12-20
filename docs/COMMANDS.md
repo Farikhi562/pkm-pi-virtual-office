@@ -60,6 +60,9 @@ Type commands in the Command Center (Office page). `Tab` completes, `↑/↓` br
 | `/intel next [member]` | What should we do next? (top 3, rule-based) |
 | `/evidence list [--status verified]` | Evidence Vault items |
 | `/evidence coverage` | Which proposal sections have verified evidence |
+| `/exec run <agent> "instruction"` | Give an AI employee a multi-step assignment (plans, uses tools, saves verified files) |
+| `/exec status` | Recent executions and their status |
+| `/kb search <words>` | Search the PKM-PI Knowledge Base (with page citations) |
 | `/provider status` | Free LLM provider status |
 
 Agent IDs: `product` (Nara), `operations` (Raka), `finance` (Sena), `technical` (Bima), `coordinator` (Lumi). Aliases: pm, ops, fin, tech, coord.

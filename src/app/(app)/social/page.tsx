@@ -5,6 +5,7 @@ import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Empty, Field, PageHeader } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
 import { addSocialAction, socialStatusAction } from '../actions';
+import { socialMediaAction } from '../actions3';
 import { fmtDate } from '@/lib/util';
 
 export const dynamic = 'force-dynamic';
@@ -47,7 +48,12 @@ export default async function SocialPage({ searchParams }: { searchParams: Promi
               <td className="max-w-[280px] whitespace-pre-wrap text-xs text-white/65">{c.caption}</td>
               <td>{w && <ActionForm action={socialStatusAction} resetOnSuccess={false} className="flex flex-col gap-1"><input type="hidden" name="id" value={c.id} />
                 <select className="input py-1 text-xs" name="status" defaultValue={c.status}>{SOCIAL_STATUSES.filter((s) => approve || !['approved', 'published'].includes(s)).map((s) => <option key={s}>{s}</option>)}</select>
-                <input className="input py-1 text-xs" name="url" placeholder="Published URL" defaultValue={c.publishedUrl ?? ''} /><button className="text-left text-xs text-sky-300">save</button></ActionForm>}</td></tr>)}</tbody></table></div> : <Empty>No content yet.</Empty>}
+                <input className="input py-1 text-xs" name="url" placeholder="Published URL" defaultValue={c.publishedUrl ?? ''} /><button className="text-left text-xs text-sky-300">save</button></ActionForm>}
+                {w && c.platform === 'instagram' && !c.publishedUrl && <div className="mt-2 space-y-1 border-t border-white/10 pt-2">
+                  {c.mediaArtifactId ? <a className="block text-[11px] text-sky-300" href={`/api/artifacts/${c.mediaArtifactId}?inline=1`} target="_blank">🖼 image ART-{c.mediaArtifactId}</a> : null}
+                  <ActionForm action={socialMediaAction} className="flex flex-col gap-1"><input type="hidden" name="contentId" value={c.id} /><input type="hidden" name="op" value="attach" /><input type="file" name="file" accept=".jpg,.jpeg" className="text-[10px]" required /><button className="text-left text-xs text-sky-300">attach JPEG</button></ActionForm>
+                  {c.mediaArtifactId ? <ActionForm action={socialMediaAction}><input type="hidden" name="contentId" value={c.id} /><input type="hidden" name="op" value="publish" /><button className="text-left text-xs text-amber-300">request publish via API</button></ActionForm> : null}
+                </div>}</td></tr>)}</tbody></table></div> : <Empty>No content yet.</Empty>}
         </Card>
       </div>
     </div>

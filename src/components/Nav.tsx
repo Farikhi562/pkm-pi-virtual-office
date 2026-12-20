@@ -2,13 +2,18 @@
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
 import clsx from 'clsx';
-import { Building2, LayoutDashboard, ListChecks, FileText, Wallet, Handshake, CalendarDays, Megaphone, Code2, Bot, ShieldCheck, Users, Cpu, Activity, Brain, FolderLock, TerminalSquare } from 'lucide-react';
+import { Building2, LayoutDashboard, ListChecks, FileText, Wallet, Handshake, CalendarDays, Megaphone, Code2, Bot, ShieldCheck, Users, Cpu, Activity, Brain, FolderLock, TerminalSquare, Workflow, BookOpen, Sheet, MessagesSquare, Plug } from 'lucide-react';
 
 export const NAV: { href: string; label: string; icon: any; group?: string }[] = [
   { href: '/office', label: 'Virtual Office', icon: Building2 },
   { href: '/dashboard', label: 'Dashboard', icon: LayoutDashboard },
+  { href: '/agents', label: 'AI Workforce', icon: Bot },
+  { href: '/executions', label: 'Agent Execution Center', icon: Workflow },
   { href: '/intelligence', label: 'Project Intelligence', icon: Brain },
+  { href: '/knowledge', label: 'PKM-PI Knowledge Base', icon: BookOpen },
   { href: '/evidence', label: 'Evidence Vault', icon: FolderLock },
+  { href: '/excel', label: 'Excel Workspace', icon: Sheet },
+  { href: '/omnichannel', label: 'Omnichannel Center', icon: MessagesSquare },
   { href: '/command', label: 'Command Center', icon: TerminalSquare },
   { href: '/tasks', label: 'Tasks', icon: ListChecks },
   { href: '/proposal', label: 'Proposal', icon: FileText },
@@ -17,7 +22,7 @@ export const NAV: { href: string; label: string; icon: any; group?: string }[] =
   { href: '/partners', label: 'Partners', icon: Handshake },
   { href: '/social', label: 'Social Media', icon: Megaphone },
   { href: '/tech', label: 'Technical', icon: Code2 },
-  { href: '/agents', label: 'AI Workforce', icon: Bot },
+  { href: '/integrations', label: 'Integrations', icon: Plug },
   { href: '/approvals', label: 'Approvals', icon: ShieldCheck, group: 'Settings' },
   { href: '/settings/providers', label: 'AI Providers', icon: Cpu, group: 'Settings' },
   { href: '/team', label: 'Team', icon: Users, group: 'Settings' },

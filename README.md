@@ -6,7 +6,11 @@ You walk into an interactive 3D office, give work to AI agents from a terminal o
 - **3D office** (React Three Fiber): reception, five offices, meeting room, coffee corner, lounge, collaboration area and a live monitoring wall.
 - **Five AI employees** — Nara (Product), Raka (Operations & Partnership), Sena (Finance), Bima (Technical), Lumi (Project Coordinator). They walk to their desk, sit and type only when a real job is running; they gather in the meeting room for real scheduled meetings; they show ⏳ when waiting for approval and ⚠ when blocked.
 - **Free LLMs only** — Ollama (local) first, then optional Gemini free tier, Groq free plan and verified-$0 OpenRouter models. Paid or unknown models are refused. If every provider is unavailable, jobs wait — no fake output.
-- **Command Center** — 57 real commands (`/task create`, `/agent delegate`, `/finance budget`, …) with autocomplete, history, permissions and confirmation for sensitive changes.
+- **Command Center** — 60 real commands (`/task create`, `/agent delegate`, `/finance budget`, …) with autocomplete, history, permissions and confirmation for sensitive changes.
+- **3.0 — Autonomous AI workforce.** The *Agent Execution Center* turns an instruction into a plan of allowlisted tool calls (knowledge, proposal, evidence, tasks, finance, spreadsheets, documents, delegation, messaging), runs it step by step with a checkpoint after every step (safe on serverless — interrupted runs resume without repeating steps), pauses for missing input or approvals, re-opens and verifies every file it produced, and writes a final report from what actually happened. The coordinator can delegate to the other agents and consolidate their real reports.
+- **PKM-PI Knowledge Base** — upload the official guide (PDF/DOCX/PPTX/XLSX/CSV/TXT/images/ZIP, drag & drop or via Telegram). Text is extracted per page with the printed page number, headings, rules (limits, prohibitions, disqualifications, dates) and the evaluation weights; tables and unreadable pages are flagged for a person. Searchable with citations like `[KB-1 p.8 (hal. 5)]`; versions are compared and only the team leader switches the active guideline.
+- **Excel Workspace** — upload .xlsx/.csv, analyse (types, missing values, duplicates, unusual values), import transactions with validation (written to the ledger only after finance approval), generate real workbooks (RAB, Realisasi, Perbandingan, Ringkasan, Bukti; evidence tracking; task tracker) with formulas, totals, filters, validation and conditional formatting — every formula is recomputed by the app after saving. Optional OneDrive/Excel Online import/export (Microsoft Graph).
+- **Telegram, WhatsApp Business, Instagram (official APIs)** and an **Omnichannel Center** — linked team members command the office from Telegram/WhatsApp and receive reports and files; messages from partners are recorded, a reply is drafted, and nothing external is sent or published without approval. See *Integrations* for the setup of each.
 - **Project management** — tasks, PKM-PI proposal tracker (22 sections, version history), finance (RAB, ledger, evidence uploads, 2026 budget rules), partners, operations & meetings, social media calendar with approval, technical backlog, dashboard, approvals, audit log.
 
 > Bahasa Indonesia — ringkas: jalankan `setup-windows.bat` sekali, lalu `start-windows.bat`. Buka http://localhost:3000, buat akun admin (Fauzan), pasang Ollama + `ollama pull llama3.2:3b`, lalu undang anggota dari halaman **Team**. Semua AI gratis; tidak ada API berbayar.
@@ -41,6 +45,16 @@ The live setup needs no Docker, PostgreSQL or Ollama on anyone's laptop. Everyon
 **How agents run without a permanent server.** Jobs live in PostgreSQL. A job is claimed atomically (`QUEUED → RUNNING` in one SQL update, so it can never run twice), executed right after the request that queued it (Next.js `after()`, bounded to the function's 300 s limit), and its result and events are stored. Each office poll (every 3 s while the office is open) also does housekeeping: jobs interrupted by a timeout are re-queued, finished agents return to idle after the completion animation, scheduled meetings move agents to the meeting room, and requests waiting for a provider are retried once one is available. The 3D office reads all of this from the database, so animations still show only real work.
 
 **Free-tier limits to know.** Vercel Hobby is for non-commercial use and has monthly function/bandwidth quotas; Neon Free has limited storage and compute hours and scales to zero when idle (first request after a pause takes a second or two); Gemini and Groq free tiers have per-minute and per-day request limits that change over time. None of these require a payment method; if any service asks for one, stop and do not add it.
+
+## 3.0 limitations (honest list)
+
+- Agents only use the tools listed in `src/lib/exec/tools.ts`; there is no live web search (research uses the knowledge base and evidence vault only).
+- Free LLM output is a draft. Plans proposed by the AI are validated; when they are unusable a deterministic playbook is used. Citations are checked automatically and a document with an invented citation fails verification.
+- No OCR: text in images/scans is not extracted (flagged for review). Legacy `.doc`/`.xls` are stored but not read — save as `.docx`/`.xlsx`.
+- Native Excel charts are not generated (library limitation); data bars are used. Generated workbooks recalculate when opened in Excel.
+- Uploads through the web app are limited to ~4 MB by the hosting platform; Telegram accepts up to 20 MB.
+- Telegram, WhatsApp, Instagram and Microsoft Graph need your own accounts/apps; until you configure them the cards say so. WhatsApp messaging may be charged by Meta; Instagram messaging for people other than app testers needs Meta app review.
+- The 3D characters are procedural (not rigged GLB models). Rendering is demand-based (full frame rate only while something moves), with adaptive pixel ratio, distance LOD, instanced plants and a 2D workspace when WebGL is missing.
 
 ## 1. Requirements (local install)
 
@@ -167,7 +181,7 @@ src/app/api           commands, SSE events, office snapshot, agent panel, approv
 src/components/office 3D scene, characters, agent panel
 src/lib/llm           provider adapters, free-only policy, fallback manager, health checks
 src/lib/agents        orchestrator (queue/worker), context builder, actions & approvals
-src/lib/commands      parser + 57 commands
+src/lib/commands      parser + 60 commands
 src/lib/finance       deterministic budget maths & rule checks
 src/lib/office        floor plan, walking graph, character state machine (pure, tested)
 src/db                Drizzle schema; drizzle/ holds SQL migrations

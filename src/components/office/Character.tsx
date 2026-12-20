@@ -1,4 +1,5 @@
 'use client';
+import type React from 'react';
 import { useEffect, useMemo, useRef } from 'react';
 import { useFrame } from '@react-three/fiber';
 import { Html, RoundedBox } from '@react-three/drei';
@@ -18,7 +19,7 @@ export const STATUS_COLOR: Record<string, string> = {
 };
 
 /** Shared between characters so two idle agents can meet for a chat. */
-export interface IdleHub { idle: Map<string, (pair: number, side: 0 | 1) => void>; pairs: number; pos?: Map<string, V2> }
+export interface IdleHub { idle: Map<string, (pair: number, side: 0 | 1) => void>; pairs: number; pos?: Map<string, V2>; active?: Set<string> }
 
 // Per-agent human look (procedural, no external assets).
 const LOOK: Record<string, { hair: 'bob' | 'short' | 'ponytail' | 'curly' | 'bun'; top: 'blazer' | 'polo' | 'cardigan' | 'hoodie' | 'vest'; pants: string; shoes: string; shirt: string; glasses?: boolean; headset?: boolean; badge?: boolean; headphones?: boolean; female: boolean }> = {
@@ -40,6 +41,9 @@ export function Character({ agent, selected, onSelect, hub, quality = 'balanced'
   const hp0 = useRef<THREE.Group>(null!), hp1 = useRef<THREE.Group>(null!);
   const kn0 = useRef<THREE.Group>(null!), kn1 = useRef<THREE.Group>(null!);
   const label = useRef<HTMLDivElement>(null);
+  const detail = useRef<THREE.Group>(null!);
+  const lodDist = quality === 'high' ? 34 : quality === 'balanced' ? 24 : 15;
+  const frameN = useRef(0);
   const cup = useRef<THREE.Group>(null!), phone = useRef<THREE.Group>(null!), doc = useRef<THREE.Group>(null!);
   const sh = [sh0, sh1], el = [el0, el1], wr = [wr0, wr1], hip = [hp0, hp1], kn = [kn0, kn1];
   const ap = agent.appearance;
@@ -116,7 +120,12 @@ export function Character({ agent, selected, onSelect, hub, quality = 'balanced'
     }
     root.current.position.set(s.pos[0], 0, s.pos[1]);
     hub.pos?.set(agent.id, s.pos);
-    if (label.current) { const near = state.camera.position.distanceTo(root.current.position) < 3.2; const v = near ? '0' : '1'; if (label.current.style.opacity !== v) label.current.style.opacity = v; }
+    if (moving || s.path.length) hub.active?.add(agent.id); else hub.active?.delete(agent.id);
+    const camDist = state.camera.position.distanceTo(root.current.position);
+    if (detail.current) detail.current.visible = camDist < lodDist;
+    // Distant, stationary characters update their pose every other rendered frame.
+    if (!moving && camDist > lodDist && (frameN.current++ & 1)) return;
+    if (label.current) { const near = camDist < 3.2; const v = near ? '0' : '1'; if (label.current.style.opacity !== v) label.current.style.opacity = v; }
     root.current.rotation.y = s.face;
 
     const act: Activity = moving ? 'walk' : (s.plan?.activity ?? 'stand');
@@ -168,7 +177,7 @@ export function Character({ agent, selected, onSelect, hub, quality = 'balanced'
           <Clothing top={look.top} accent={ap.accent ?? '#fff'} shirt={look.shirt} color={topColor} badge={look.badge} />
           <mesh position-y={0.55}><cylinderGeometry args={[0.048, 0.055, 0.1, 12]} />{mat(skin, 0.6)}</mesh>
           <group ref={head} position-y={0.6}>
-            <Head skin={skin} hairColor={ap.hair ?? '#2b1d14'} hair={look.hair} female={look.female} glasses={look.glasses} headset={look.headset} headphones={look.headphones} seg={seg} />
+            <Head detailRef={detail} skin={skin} hairColor={ap.hair ?? '#2b1d14'} hair={look.hair} female={look.female} glasses={look.glasses} headset={look.headset} headphones={look.headphones} seg={seg} />
           </group>
           {[0, 1].map((i) => (
             <group key={i} ref={sh[i]} position={[i ? 0.225 : -0.225, 0.46, 0]}>
@@ -255,12 +264,13 @@ function pose(act: Activity, t: number, s: { speed: number; phase: number; greet
 }
 
 // ---------------- body parts ----------------
-function Head({ skin, hairColor, hair, female, glasses, headset, headphones, seg }: { skin: string; hairColor: string; hair: string; female: boolean; glasses?: boolean; headset?: boolean; headphones?: boolean; seg: number }) {
+function Head({ detailRef, skin, hairColor, hair, female, glasses, headset, headphones, seg }: { detailRef: React.Ref<THREE.Group>; skin: string; hairColor: string; hair: string; female: boolean; glasses?: boolean; headset?: boolean; headphones?: boolean; seg: number }) {
   const hm = <meshStandardMaterial color={hairColor} roughness={0.85} />;
   return (
     <group>
       <mesh position-y={0.13} scale={[0.9, 1.08, 0.98]} castShadow><sphereGeometry args={[0.115, seg + 6, seg + 6]} /><meshStandardMaterial color={skin} roughness={0.55} /></mesh>
       <mesh position={[0, 0.05, 0.03]} scale={[0.85, 0.7, 0.9]}><sphereGeometry args={[0.095, seg, seg]} /><meshStandardMaterial color={skin} roughness={0.55} /></mesh>
+      <group ref={detailRef}>
       {[-1, 1].map((x) => <mesh key={x} position={[x * 0.104, 0.12, -0.005]} scale={[0.4, 0.75, 0.55]}><sphereGeometry args={[0.04, 10, 10]} /><meshStandardMaterial color={skin} roughness={0.6} /></mesh>)}
       {[-1, 1].map((x) => (
         <group key={x} position={[x * 0.04, 0.145, 0.098]}>
@@ -271,13 +281,14 @@ function Head({ skin, hairColor, hair, female, glasses, headset, headphones, seg
       ))}
       <mesh position={[0, 0.115, 0.112]} rotation-x={0.25}><coneGeometry args={[0.014, 0.045, 8]} /><meshStandardMaterial color={skin} roughness={0.55} /></mesh>
       <mesh position={[0, 0.07, 0.1]} rotation-x={Math.PI / 2} scale={[1, 1, 0.6]}><torusGeometry args={[0.018, 0.0055, 6, 14, Math.PI]} /><meshStandardMaterial color={female ? '#b5555a' : '#8a5048'} roughness={0.5} /></mesh>
+      </group>
       <mesh position={[0, 0.17, -0.01]} scale={[0.96, 0.9, 1.02]}><sphereGeometry args={[0.122, seg + 4, seg, 0, Math.PI * 2, 0, Math.PI * 0.52]} />{hm}</mesh>
       {hair === 'bob' && <mesh position={[0, 0.08, -0.02]} scale={[1.02, 1, 1]}><cylinderGeometry args={[0.122, 0.128, 0.16, seg + 4, 1, true, Math.PI * 0.32, Math.PI * 1.36]} /><meshStandardMaterial color={hairColor} roughness={0.85} side={THREE.DoubleSide} /></mesh>}
       {hair === 'ponytail' && <><mesh position={[0, 0.1, -0.12]} rotation-x={0.3}><capsuleGeometry args={[0.03, 0.16, 4, 10]} />{hm}</mesh><mesh position={[0, 0.16, -0.1]}><torusGeometry args={[0.025, 0.008, 6, 12]} /><meshStandardMaterial color="#6b4fa0" /></mesh></>}
       {hair === 'bun' && <mesh position={[0, 0.26, -0.07]}><sphereGeometry args={[0.055, 14, 14]} />{hm}</mesh>}
       {hair === 'curly' && [0, 1, 2, 3, 4, 5, 6].map((i) => <mesh key={i} position={[Math.cos(i) * 0.08, 0.23 + (i % 2) * 0.01, Math.sin(i) * 0.06 - 0.01]}><sphereGeometry args={[0.042, 10, 10]} />{hm}</mesh>)}
       {hair === 'short' && <mesh position={[0, 0.22, 0.06]} rotation-x={-0.5} scale={[1, 0.35, 0.6]}><sphereGeometry args={[0.1, 12, 10]} />{hm}</mesh>}
-      {glasses && <group position={[0, 0.145, 0.112]}>{[-1, 1].map((x) => <mesh key={x} position-x={x * 0.04}><torusGeometry args={[0.022, 0.0035, 6, 18]} /><meshStandardMaterial color="#2a2a30" metalness={0.6} roughness={0.3} /></mesh>)}<mesh><boxGeometry args={[0.03, 0.004, 0.004]} /><meshStandardMaterial color="#2a2a30" /></mesh></group>}
+      {glasses && <group position={[0, 0.145, 0.112]} name="acc">{[-1, 1].map((x) => <mesh key={x} position-x={x * 0.04}><torusGeometry args={[0.022, 0.0035, 6, 18]} /><meshStandardMaterial color="#2a2a30" metalness={0.6} roughness={0.3} /></mesh>)}<mesh><boxGeometry args={[0.03, 0.004, 0.004]} /><meshStandardMaterial color="#2a2a30" /></mesh></group>}
       {headset && <group><mesh position-y={0.17} rotation-z={Math.PI / 2}><torusGeometry args={[0.128, 0.008, 6, 24, Math.PI]} /><meshStandardMaterial color="#222" /></mesh><mesh position={[0.122, 0.12, 0]}><cylinderGeometry args={[0.03, 0.03, 0.025, 14]} /><meshStandardMaterial color="#222" /></mesh><mesh position={[0.1, 0.07, 0.07]} rotation-y={-0.6}><capsuleGeometry args={[0.004, 0.09, 2, 6]} /><meshStandardMaterial color="#222" /></mesh></group>}
       {headphones && <mesh position={[0, -0.02, 0]} rotation-x={Math.PI / 2}><torusGeometry args={[0.1, 0.012, 8, 24]} /><meshStandardMaterial color="#1f2937" roughness={0.4} /></mesh>}
     </group>

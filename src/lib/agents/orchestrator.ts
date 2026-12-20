@@ -210,6 +210,10 @@ export async function processQueue() {
     busyAgents.add(j.agentId); w.running.add(j.id);
     runJob(j.id).catch((e) => console.error('[agents] job error', e)).finally(() => { w.running.delete(j.id); kickWorker(); });
   }
+  if (!w.running.size && !(w as any).execBusy) {
+    (w as any).execBusy = true;
+    import('@/lib/exec/engine').then(async (m) => { await m.execHousekeeping(); await m.drainExecutions(60_000); }).catch((e) => console.error('[exec]', e)).finally(() => { (w as any).execBusy = false; });
+  }
   // Every minute: if a provider became available, re-queue saved requests (max 5 automatic attempts).
   if (Date.now() - w.lastProviderCheck > 60_000) {
     w.lastProviderCheck = Date.now();
@@ -228,13 +232,16 @@ export async function drainQueue(budgetMs = 240_000) {
   const t0 = Date.now();
   while (Date.now() - t0 < budgetMs) {
     const running = await db.select().from(schema.agentJobs).where(eq(schema.agentJobs.status, 'RUNNING'));
-    if (running.length >= Math.max(1, Number(process.env.AGENT_CONCURRENCY ?? 1))) return;
+    if (running.length >= Math.max(1, Number(process.env.AGENT_CONCURRENCY ?? 1))) break;
     const busy = new Set(running.map((j) => j.agentId));
     const queued = await db.select().from(schema.agentJobs).where(eq(schema.agentJobs.status, 'QUEUED')).orderBy(asc(schema.agentJobs.id)).limit(10);
     const next = queued.find((j) => !busy.has(j.agentId));
-    if (!next) return;
+    if (!next) break;
     await runJob(next.id);
   }
+  // Autonomous executions (3.0) share the same request-scoped time budget.
+  const left = budgetMs - (Date.now() - t0);
+  if (left > 30_000) { const { drainExecutions } = await import('@/lib/exec/engine'); await drainExecutions(left); }
 }
 
 /** Housekeeping that a permanent worker would do; on serverless it runs on each office poll. Cheap and idempotent. */
@@ -266,7 +273,9 @@ export async function housekeeping() {
     }
   }
   const queued = await db.select({ id: schema.agentJobs.id }).from(schema.agentJobs).where(eq(schema.agentJobs.status, 'QUEUED')).limit(1);
-  return { queued: queued.length > 0 };
+  const { execHousekeeping } = await import('@/lib/exec/engine');
+  const ex = await execHousekeeping();
+  return { queued: queued.length > 0 || ex.runnable };
 }
 
 async function scheduleDrain() {

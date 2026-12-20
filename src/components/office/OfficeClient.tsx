@@ -1,13 +1,14 @@
 'use client';
 import dynamic from 'next/dynamic';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Maximize2, Info, TerminalSquare, Building2, UserRound, Monitor, Users } from 'lucide-react';
+import { Maximize2, Info, TerminalSquare, Building2, UserRound, Monitor, Users, LayoutGrid } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ROOMS } from '@/lib/office/layout';
 import { Terminal } from '@/components/Terminal';
 import { AgentPanel } from './AgentPanel';
 import { STATUS_COLOR, type Quality } from './Character';
-import type { SceneData, ViewMode } from './OfficeScene';
+import type { PerfReport, SceneData, ViewMode } from './OfficeScene';
+import { Office2D } from './Office2D';
 
 const OfficeScene = dynamic(() => import('./OfficeScene').then((m) => m.OfficeScene), { ssr: false, loading: () => <div className="flex h-full items-center justify-center text-sm text-white/40">Building the office…</div> });
 
@@ -21,6 +22,15 @@ export function OfficeClient({ initial }: { initial: SceneData }) {
   const [view, setView] = useState<ViewMode>('overview');
   const [quality, setQuality] = useState<Quality>('balanced');
   const [paused, setPaused] = useState(false);
+  const [flat, setFlat] = useState(false);
+  const [noGl, setNoGl] = useState(false);
+  const [perf, setPerf] = useState<PerfReport | null>(null);
+  const onPerf = useCallback((r: PerfReport) => setPerf(r), []);
+  useEffect(() => {
+    try { const c = document.createElement('canvas'); if (!(c.getContext('webgl2') || c.getContext('webgl'))) { setNoGl(true); setFlat(true); } } catch { setNoGl(true); setFlat(true); }
+    try { if (localStorage.getItem('office-2d') === '1') setFlat(true); } catch {}
+  }, []);
+  const toggleFlat = () => { const v = !flat; setFlat(v); try { localStorage.setItem('office-2d', v ? '1' : '0'); } catch {} };
   useEffect(() => {
     try { const q = localStorage.getItem('office-quality'); if (q === 'high' || q === 'balanced' || q === 'performance') setQuality(q); else if ((navigator.hardwareConcurrency ?? 8) <= 4) setQuality('performance'); } catch {}
     const onVis = () => setPaused(document.visibilityState !== 'visible');
@@ -38,27 +48,39 @@ export function OfficeClient({ initial }: { initial: SceneData }) {
     timer.current = setTimeout(() => fetch('/api/office').then((r) => r.json()).then((d) => { setData(d); setVersion((v) => v + 1); }).catch(() => {}), 250);
   }, []);
 
-  // Polling keeps the office in sync with the database (required on serverless hosting, harmless locally).
+  // Polling keeps the office in sync with the database (required on serverless hosting). Adaptive: 3 s while agents work,
+  // 8 s when everyone is idle, paused while the tab is hidden; unchanged snapshots do not re-render React.
   const seen = useRef(0);
+  const lastJson = useRef('');
   useEffect(() => {
-    let stop = false;
+    let stop = false; let t: ReturnType<typeof setTimeout> | null = null;
     const tick = async () => {
-      if (stop || document.visibilityState !== 'visible') return;
-      try {
-        const d = await (await fetch('/api/office', { cache: 'no-store' })).json();
-        if (d?.agents) {
-          setData(d); setVersion((v) => v + 1);
-          const fresh = (d.recentEvents ?? []).filter((e: any) => e.id > seen.current).reverse();
-          if (fresh.length) {
-            if (seen.current) setFeed((f) => [...fresh.map((e: any) => ({ id: e.id, text: `${names.current[e.agentId] ?? e.agentId}: ${e.message}`, color: e.type === 'failed' ? '#ef4444' : e.type === 'waiting_provider' ? '#f4b400' : e.type === 'completed' ? '#22c55e' : '#7aa2ff' })).reverse(), ...f].slice(0, 6));
-            seen.current = Math.max(seen.current, ...fresh.map((e: any) => e.id));
+      let busy = true;
+      if (!stop && document.visibilityState === 'visible') {
+        try {
+          const text = await (await fetch('/api/office', { cache: 'no-store' })).text();
+          const d = JSON.parse(text);
+          if (d?.agents) {
+            busy = d.agents.some((a: any) => a.status !== 'IDLE') || d.agents.some((a: any) => a.queued > 0);
+            if (text !== lastJson.current) {
+              lastJson.current = text;
+              setData(d); setVersion((v) => v + 1);
+              const fresh = (d.recentEvents ?? []).filter((e: any) => e.id > seen.current).reverse();
+              if (fresh.length) {
+                if (seen.current) setFeed((f) => [...fresh.map((e: any) => ({ id: e.id, text: `${names.current[e.agentId] ?? e.agentId}: ${e.message}`, color: /failed/.test(e.type) ? '#ef4444' : /waiting/.test(e.type) ? '#f4b400' : /completed/.test(e.type) ? '#22c55e' : '#7aa2ff' })).reverse(), ...f].slice(0, 6));
+                seen.current = Math.max(seen.current, ...fresh.map((e: any) => e.id));
+              }
+            }
           }
-        }
-      } catch {}
+        } catch {}
+      }
+      if (!stop) t = setTimeout(tick, document.visibilityState !== 'visible' ? 15000 : busy ? 3000 : 8000);
     };
     seen.current = Math.max(0, ...((initial as any).recentEvents ?? []).map((e: any) => e.id));
-    const iv = setInterval(tick, 3000);
-    return () => { stop = true; clearInterval(iv); };
+    t = setTimeout(tick, 3000);
+    const onVis = () => { if (document.visibilityState === 'visible') { if (t) clearTimeout(t); tick(); } };
+    document.addEventListener('visibilitychange', onVis);
+    return () => { stop = true; if (t) clearTimeout(t); document.removeEventListener('visibilitychange', onVis); };
   }, [initial]);
 
   useEffect(() => {
@@ -80,9 +102,10 @@ export function OfficeClient({ initial }: { initial: SceneData }) {
   return (
     <div className="flex h-[calc(100vh-108px)] flex-col gap-3 p-3 md:h-screen lg:flex-row">
       <div className="relative min-h-[52vh] flex-1 overflow-hidden rounded-2xl border border-white/10 bg-[#0c0f1c] lg:min-h-0">
-        <OfficeScene data={data} selected={selected} view={view} quality={quality} paused={paused}
+        {flat ? <Office2D data={data} selected={selected} onSelect={(id) => setSelected(id)} noGl={noGl} /> : <OfficeScene data={data} selected={selected} view={view} quality={quality} paused={paused} onPerf={onPerf}
           onSelect={(id) => { setSelected(id || null); if (id) { setRoom(null); if (view === 'overview' || view === 'meeting') setView('agent'); } else if (view === 'agent') setView('overview'); }}
-          focusRoom={room} onRoom={(id) => { setRoom(id); setSelected(null); }} />
+          focusRoom={room} onRoom={(id) => { setRoom(id); setSelected(null); }} />}
+        {!flat && perf?.recommend && perf.recommend !== quality && <button onClick={() => pickQuality(perf.recommend!)} className="absolute bottom-14 left-1/2 z-10 -translate-x-1/2 rounded-full bg-amber-500/90 px-3 py-1 text-xs text-black shadow">Measured {perf.fps} FPS — switch to {perf.recommend} quality?</button>}
         {/* overlays */}
         <div className="pointer-events-none absolute left-3 top-3 flex flex-col gap-2">
           <div className={`pointer-events-auto max-w-[48vw] truncate rounded-full px-3 py-1 text-xs md:max-w-none ${data.provider.ready ? 'bg-emerald-500/20 text-emerald-200' : 'bg-amber-500/20 text-amber-200'}`} title={data.provider.reason}>
@@ -96,6 +119,7 @@ export function OfficeClient({ initial }: { initial: SceneData }) {
           </AnimatePresence>
         </div>
         <div className="absolute right-3 top-3 flex flex-wrap justify-end gap-1">
+          <button onClick={toggleFlat} title={flat ? 'Back to 3D office' : '2D workspace (no 3D)'} className={`rounded-lg border border-white/10 px-2 py-1.5 text-[11px] ${flat ? 'bg-white/15 text-white' : 'bg-ink-900/90 text-white/60'}`} disabled={noGl}><LayoutGrid size={13} /></button>
           <div className="flex overflow-hidden rounded-lg border border-white/10 bg-ink-900/90">
             {([['overview', Building2, 'Full office'], ['agent', UserRound, 'Focus agent'], ['workstation', Monitor, 'Workstation'], ['meeting', Users, 'Meeting room']] as const).map(([v, Icon, label]) => (
               <button key={v} title={label} aria-label={label} onClick={() => pickView(v)} className={`flex items-center gap-1 px-2 py-1.5 text-[11px] ${view === v && !room ? 'bg-white/15 text-white' : 'text-white/60'}`}><Icon size={13} /><span className="hidden xl:inline">{label}</span></button>

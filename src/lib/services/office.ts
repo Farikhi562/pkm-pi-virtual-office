@@ -11,11 +11,15 @@ export async function officeSnapshot(opts: { maintain?: boolean } = {}) {
   if (opts.maintain && isServerless()) {
     const h = await housekeeping();
     if (h.queued) kickWorker();
+    // Refresh the Instagram long-lived token when it gets old (no network call otherwise; no-op when not connected).
+    const { refreshInstagramToken } = await import('@/lib/channels/integrations');
+    void refreshInstagramToken().catch(() => {});
   }
   const agents = await db.select().from(schema.agents);
   const jobIds = agents.map((a) => a.currentJobId).filter((x): x is number => !!x);
   const jobs = jobIds.length ? await db.select().from(schema.agentJobs).where(inArray(schema.agentJobs.id, jobIds)) : [];
   const queue = await db.select().from(schema.agentJobs).where(inArray(schema.agentJobs.status, ['QUEUED', 'WAITING_PROVIDER', 'RUNNING']));
+  const execQueue = await db.select({ agentId: schema.executions.agentId }).from(schema.executions).where(inArray(schema.executions.status, ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING', 'WAITING_APPROVAL', 'WAITING_INPUT']));
   const now = new Date();
   const meetings = await db.select().from(schema.meetings).where(and(lte(schema.meetings.startAt, new Date(now.getTime() + 864e5)), gte(schema.meetings.endAt, now)));
   const approvals = await pendingApprovals();
@@ -30,7 +34,7 @@ export async function officeSnapshot(opts: { maintain?: boolean } = {}) {
     agents: agents.map((a) => ({
       id: a.id, name: a.name, role: a.role, status: a.status, statusDetail: a.statusDetail, appearance: a.appearance, supportsMemberId: a.supportsMemberId,
       currentJob: jobs.find((j) => j.id === a.currentJobId) ? { id: a.currentJobId!, prompt: jobs.find((j) => j.id === a.currentJobId)!.prompt, kind: jobs.find((j) => j.id === a.currentJobId)!.kind } : null,
-      queued: queue.filter((j) => j.agentId === a.id && j.status === 'QUEUED').length,
+      queued: queue.filter((j) => j.agentId === a.id && j.status === 'QUEUED').length + execQueue.filter((x) => x.agentId === a.id).length,
       waitingProvider: queue.filter((j) => j.agentId === a.id && j.status === 'WAITING_PROVIDER').length,
       pendingApprovals: approvals.filter((p) => p.agentId === a.id).length,
     })),

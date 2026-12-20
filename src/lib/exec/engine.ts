@@ -1,0 +1,502 @@
+/**
+ * Autonomous execution engine.
+ * REQUEST → PLANNING (free LLM proposes a plan from the allowlisted tools; validated; a deterministic playbook is used when the plan is unusable)
+ * → EXECUTING (one step at a time, checkpoint after every step, approvals and delegation pause the run)
+ * → VERIFYING (every file is re-opened and checked) → COMPLETED / FAILED, with a final report built from what actually happened.
+ * Serverless-safe: work runs in short slices with a lease (lockedUntil); an interrupted run resumes from the last finished step.
+ */
+import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
+import { db, schema } from '@/db';
+import { publish } from '@/lib/events';
+import { logActivity, notify } from '@/lib/audit';
+import { generate } from '@/lib/llm/manager';
+import { dbProviderStore } from '@/lib/llm/store';
+import { anyProviderReady } from '@/lib/llm/health';
+import { NoProviderAvailableError } from '@/lib/llm/types';
+import { setAgentStatus } from '@/lib/agents/orchestrator';
+import { createApproval } from '@/lib/services/core';
+import { artCode } from '@/lib/files';
+import { activeGuideline, kbCode } from '@/lib/knowledge/service';
+import { TOOLS, canUseTool, toolsFor, type ToolCtx } from './tools';
+
+export type Execution = typeof schema.executions.$inferSelect;
+export type Step = typeof schema.executionSteps.$inferSelect;
+export const execCode = (id: number) => `EXEC-${String(id).padStart(3, '0')}`;
+const TERMINAL = ['COMPLETED', 'FAILED', 'CANCELLED'];
+const RUNNABLE = ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING'];
+const LEASE_MS = 5 * 60_000;
+const MAX_STEPS = 12;
+
+async function event(e: Pick<Execution, 'id' | 'agentId'>, type: string, message: string) {
+  await db.insert(schema.agentEvents).values({ jobId: null, agentId: e.agentId, type: `exec_${type}`, message: `${execCode(e.id)} ${message}`.slice(0, 1000) });
+  publish({ type: 'exec', executionId: e.id, agentId: e.agentId, event: type, message });
+}
+async function patch(id: number, v: Partial<Execution>) {
+  await db.update(schema.executions).set({ ...v, updatedAt: new Date() }).where(eq(schema.executions.id, id));
+  publish({ type: 'data', scope: 'executions' });
+}
+
+// ------------------------------------------------------------------ create / control
+export async function createExecution(input: { agentId: string; instruction: string; requestedBy: string | null; channel?: string; channelRef?: string | null; parentId?: number | null }) {
+  const instruction = input.instruction.trim().slice(0, 4000);
+  if (instruction.length < 5) throw new Error('The instruction is empty.');
+  const [agent] = await db.select().from(schema.agents).where(eq(schema.agents.id, input.agentId));
+  if (!agent) throw new Error(`Unknown agent "${input.agentId}".`);
+  const dup = await db.select().from(schema.executions).where(and(eq(schema.executions.agentId, input.agentId), eq(schema.executions.instruction, instruction), inArray(schema.executions.status, RUNNABLE), input.parentId ? eq(schema.executions.parentId, input.parentId) : isNull(schema.executions.parentId)));
+  if (dup.length) return { execution: dup[0], duplicate: true };
+  const [ex] = await db.insert(schema.executions).values({ agentId: input.agentId, instruction, requestedBy: input.requestedBy, channel: input.channel ?? 'app', channelRef: input.channelRef ?? null, parentId: input.parentId ?? null }).returning();
+  await event(ex, 'queued', `received from ${input.requestedBy ?? (input.parentId ? execCode(input.parentId) : 'system')} via ${ex.channel}: ${instruction.slice(0, 120)}`);
+  await logActivity(input.requestedBy ? 'member' : 'agent', input.requestedBy ?? 'coordinator', 'exec.create', `${execCode(ex.id)} → ${agent.name}: ${instruction.slice(0, 160)}`);
+  kick();
+  return { execution: ex, duplicate: false };
+}
+
+export async function cancelExecution(id: number, by: string) {
+  const ex = await getExecution(id);
+  if (TERMINAL.includes(ex.status)) throw new Error(`${execCode(id)} is already ${ex.status}.`);
+  await patch(id, { status: 'CANCELLED', finishedAt: new Date(), lockedUntil: null, finalReport: (ex.finalReport ?? '') + `\nCancelled by ${by}.` });
+  for (const c of await db.select().from(schema.executions).where(eq(schema.executions.parentId, id))) if (!TERMINAL.includes(c.status)) await cancelExecution(c.id, by);
+  await event(ex, 'cancelled', `cancelled by ${by}`);
+  await settleAgent(ex.agentId);
+}
+
+/** Answer to WAITING_INPUT: the instruction is extended and the run re-plans; finished steps and files are kept. */
+export async function provideInput(id: number, by: string, text: string) {
+  const ex = await getExecution(id);
+  if (ex.status !== 'WAITING_INPUT' && ex.status !== 'BLOCKED') throw new Error(`${execCode(id)} is not waiting for input.`);
+  const memory = { ...ex.memory, _inputs: [...(ex.memory._inputs ?? []), { by, text: text.slice(0, 2000), at: new Date().toISOString() }] };
+  // The old plan is superseded: unfinished steps will not run; finished steps and their files are kept.
+  await db.update(schema.executionSteps).set({ status: 'skipped', error: 'superseded by re-plan' }).where(and(eq(schema.executionSteps.executionId, id), inArray(schema.executionSteps.status, ['pending', 'failed', 'running'])));
+  await patch(id, { status: 'QUEUED', plan: null, waitingFor: null, error: null, memory });
+  await event(ex, 'input', `input received from ${by}; re-planning`);
+  kick();
+}
+
+export async function retryExecution(id: number) {
+  const ex = await getExecution(id);
+  if (!['FAILED', 'BLOCKED'].includes(ex.status)) throw new Error(`${execCode(id)} is ${ex.status}; only failed or blocked runs can be retried.`);
+  await db.update(schema.executionSteps).set({ status: 'pending', error: null }).where(and(eq(schema.executionSteps.executionId, id), eq(schema.executionSteps.status, 'failed')));
+  await patch(id, { status: ex.plan ? 'EXECUTING' : 'QUEUED', error: null, waitingFor: null, finishedAt: null });
+  kick();
+}
+
+export async function getExecution(id: number) {
+  const [ex] = await db.select().from(schema.executions).where(eq(schema.executions.id, id));
+  if (!ex) throw new Error(`${execCode(id)} not found.`);
+  return ex;
+}
+export async function executionDetail(id: number) {
+  const ex = await getExecution(id);
+  const [steps, artifacts, children, approvals] = await Promise.all([
+    db.select().from(schema.executionSteps).where(eq(schema.executionSteps.executionId, id)).orderBy(asc(schema.executionSteps.idx)),
+    db.select().from(schema.artifacts).where(eq(schema.artifacts.executionId, id)).orderBy(asc(schema.artifacts.id)),
+    db.select().from(schema.executions).where(eq(schema.executions.parentId, id)).orderBy(asc(schema.executions.id)),
+    db.select().from(schema.approvals).where(and(eq(schema.approvals.actionType, 'exec_step'), sql`(${schema.approvals.payload}->>'executionId')::int = ${id}`)),
+  ]);
+  return { ex, steps, artifacts, children, approvals };
+}
+export async function listExecutions(limit = 60) { return db.select().from(schema.executions).orderBy(desc(schema.executions.id)).limit(limit); }
+
+// ------------------------------------------------------------------ planning
+interface PlanStep { id: string; tool: string; input: any; why: string }
+const has = (s: string, ...w: RegExp[]) => w.some((r) => r.test(s));
+
+/** Deterministic plans for the team's most common requests (used when the AI plan is unusable, and shown to the AI as a recommendation). */
+export function playbook(agentId: string, instruction: string): { goal: string; steps: PlanStep[] } | null {
+  const t = instruction.toLowerCase();
+  const babM = /bab\s*([1-4])/i.exec(instruction);
+  const wantsSheet = has(t, /excel|xlsx|spreadsheet|sheet|tabel pelacakan|tracking|lembar kerja|workbook/);
+  if (agentId === 'coordinator' && has(t, /operasional|operational|mingguan|weekly|review.*(minggu|week)|laporan lengkap|semua divisi|all divisions/)) {
+    return { goal: 'Cross-division operational review', steps: [
+      { id: 's1', tool: 'project.report', input: {}, why: 'Current project status from records' },
+      { id: 's2', tool: 'agent.delegate', input: { agentId: 'operations', instruction: 'Ringkas kegiatan operasional & mitra minggu ini dari data aplikasi: tugas divisi operasional, rapat, tindak lanjut mitra, hambatan.' }, why: 'Operations input' },
+      { id: 's3', tool: 'agent.delegate', input: { agentId: 'finance', instruction: 'Ringkas kondisi keuangan minggu ini dari data aplikasi: realisasi vs RAB, pelanggaran aturan anggaran, bukti yang belum ada.' }, why: 'Finance input' },
+      { id: 's4', tool: 'agent.delegate', input: { agentId: 'technical', instruction: 'Ringkas progres teknis minggu ini dari data aplikasi: tugas teknis, bug, hambatan.' }, why: 'Technical input' },
+      { id: 's5', tool: 'agent.delegate', input: { agentId: 'product', instruction: 'Ringkas progres proposal minggu ini dari data aplikasi: bagian yang selesai/kosong, cakupan bukti, prioritas berikutnya.' }, why: 'Product input' },
+      { id: 's6', tool: 'document.write', input: { title: 'Tinjauan Operasional Mingguan', brief: 'Gabungkan laporan semua divisi menjadi satu tinjauan: ringkasan, per divisi, risiko & hambatan, keputusan yang dibutuhkan, tugas minggu depan. Sebutkan bila ada divisi yang laporannya gagal/kosong.', use: ['s1', 's2', 's3', 's4', 's5'] }, why: 'Consolidate verified reports' },
+      { id: 's7', tool: 'document.create', input: { fromStep: 's6', format: 'docx' }, why: 'Deliverable file' },
+      { id: 's8', tool: 'document.verify', input: { fromStep: 's7' }, why: 'Check the file' },
+    ] };
+  }
+  if (has(t, /panduan|guideline|pedoman|guide/) && has(t, /gap|kesenjangan|bandingkan|compare|review|tinjau|kekurangan|missing|periksa|cek|analis/)) {
+    const topic = babM ? `BAB ${babM[1]}` : 'Sistematika Penulisan Isi Utama Proposal';
+    const steps: PlanStep[] = [
+      { id: 's1', tool: 'knowledge.retrieve', input: { topic }, why: `Guideline requirements for ${topic}` },
+      { id: 's2', tool: 'knowledge.rules', input: { kinds: ['content', 'format', 'disqualification', 'evaluation'] }, why: 'Rules and evaluation criteria' },
+      { id: 's3', tool: 'proposal.read', input: {}, why: 'Current proposal content' },
+      { id: 's4', tool: 'proposal.review', input: {}, why: 'Deterministic structure and evidence check' },
+      { id: 's5', tool: 'evidence.coverage', input: {}, why: 'Supporting evidence per section' },
+    ];
+    if (wantsSheet) steps.push({ id: 's6', tool: 'spreadsheet.create', input: { template: 'evidence_tracking', title: 'Pelacakan bukti proposal PKM-PI' }, why: 'Tracking workbook' }, { id: 's7', tool: 'spreadsheet.verify', input: { fromStep: 's6' }, why: 'Verify formulas' });
+    const n = steps.length;
+    steps.push(
+      { id: `s${n + 1}`, tool: 'document.write', input: { title: babM ? `Analisis Kesenjangan BAB ${babM[1]} terhadap Panduan PKM-PI` : 'Tinjauan Proposal terhadap Panduan PKM-PI', brief: `Untuk ${babM ? `BAB ${babM[1]}` : 'seluruh proposal'}: daftar setiap persyaratan panduan (dengan rujukan halaman), bandingkan dengan isi proposal kita, tandai Terpenuhi / Sebagian / Belum, sebutkan bukti yang hilang, lalu langkah perbaikan yang konkret dan siapa yang mengerjakan.`, use: steps.map((s) => s.id) }, why: 'Structured analysis' },
+      { id: `s${n + 2}`, tool: 'document.create', input: { fromStep: `s${n + 1}`, format: 'docx' }, why: 'Downloadable document' },
+      { id: `s${n + 3}`, tool: 'document.verify', input: { fromStep: `s${n + 2}` }, why: 'Verify the document' },
+    );
+    return { goal: `Guideline gap analysis${babM ? ` for BAB ${babM[1]}` : ''}`, steps };
+  }
+  if (has(t, /keuangan|financial|finance|anggaran|rab|budget|realisasi|pengeluaran/) && (agentId === 'finance' || agentId === 'coordinator')) {
+    const usesUpload = has(t, /excel|xlsx|upload|unggah|file|catatan|records|csv/);
+    const steps: PlanStep[] = [];
+    if (usesUpload) steps.push({ id: 's1', tool: 'spreadsheet.read', input: {}, why: 'Read the uploaded financial records' }, { id: 's2', tool: 'spreadsheet.analyze', input: {}, why: 'Validate columns, missing values, duplicates, unusual values' }, { id: 's3', tool: 'spreadsheet.import_preview', input: {}, why: 'Map to ledger and check against existing records' });
+    const k = steps.length;
+    steps.push(
+      { id: `s${k + 1}`, tool: 'finance.summary', input: {}, why: 'Budget vs realisation, rule checks (deterministic)' },
+      { id: `s${k + 2}`, tool: 'knowledge.rules', input: { kinds: ['budget'] }, why: 'Budget rules from the guideline' },
+      { id: `s${k + 3}`, tool: 'spreadsheet.create', input: { template: 'budget', title: 'Analisis Anggaran PKM-PI' }, why: 'Excel analysis workbook' },
+      { id: `s${k + 4}`, tool: 'spreadsheet.verify', input: { fromStep: `s${k + 3}` }, why: 'Recompute formulas' },
+    );
+    if (usesUpload) steps.push({ id: `s${k + 5}`, tool: 'spreadsheet.create', input: { template: 'analysis', title: 'Validasi data unggahan', fromStep: 's2' }, why: 'Validation workbook' }, { id: `s${k + 6}`, tool: 'spreadsheet.verify', input: { fromStep: `s${k + 5}` }, why: 'Verify' });
+    const m = steps.length;
+    steps.push(
+      { id: `s${m + 1}`, tool: 'document.write', input: { title: 'Laporan Analisis Keuangan', brief: 'Ringkasan keuangan: anggaran vs realisasi per kategori, pelanggaran aturan (dengan rujukan panduan), ketidakwajaran data, data yang hilang, rekomendasi. Semua angka harus disalin dari sumber; jangan menghitung sendiri.', use: steps.map((s) => s.id) }, why: 'Summary report' },
+      { id: `s${m + 2}`, tool: 'document.create', input: { fromStep: `s${m + 1}`, format: 'docx' }, why: 'Deliverable' },
+      { id: `s${m + 3}`, tool: 'document.verify', input: { fromStep: `s${m + 2}` }, why: 'Verify' },
+    );
+    return { goal: 'Financial analysis', steps };
+  }
+  if (wantsSheet && has(t, /bukti|evidence/)) return { goal: 'Evidence tracking workbook', steps: [
+    { id: 's1', tool: 'evidence.coverage', input: {}, why: 'Coverage per section' },
+    { id: 's2', tool: 'spreadsheet.create', input: { template: 'evidence_tracking', title: 'Pelacakan bukti proposal PKM-PI' }, why: 'Workbook' },
+    { id: 's3', tool: 'spreadsheet.verify', input: { fromStep: 's2' }, why: 'Verify' },
+  ] };
+  if (wantsSheet && has(t, /tugas|task/)) return { goal: 'Task tracker workbook', steps: [
+    { id: 's1', tool: 'spreadsheet.create', input: { template: 'task_tracker', title: 'Pelacak tugas PKM-PI' }, why: 'Workbook' },
+    { id: 's2', tool: 'spreadsheet.verify', input: { fromStep: 's1' }, why: 'Verify' },
+  ] };
+  if (has(t, /progress|progres|status|kondisi|laporan|report|ringkas|briefing/)) return { goal: 'Project status report', steps: [
+    { id: 's1', tool: 'project.report', input: {}, why: 'Status from records' },
+    { id: 's2', tool: 'evidence.coverage', input: {}, why: 'Evidence status' },
+    { id: 's3', tool: 'document.write', input: { title: 'Laporan Progres Proyek', brief: `Jawab permintaan: "${instruction.slice(0, 300)}". Ringkas kondisi, risiko, hambatan, dan 3 prioritas berikutnya berdasarkan data.`, use: ['s1', 's2'] }, why: 'Answer' },
+  ] };
+  return null;
+}
+
+async function makePlan(ex: Execution): Promise<{ goal: string; source: 'ai' | 'playbook'; steps: PlanStep[] } | { missing: string }> {
+  const tools = toolsFor(ex.agentId);
+  const pb = playbook(ex.agentId, ex.instruction);
+  const inputs: any[] = ex.memory._inputs ?? [];
+  const done = await db.select().from(schema.executionSteps).where(and(eq(schema.executionSteps.executionId, ex.id), eq(schema.executionSteps.status, 'done')));
+  const guide = await activeGuideline();
+  const files = await db.select({ id: schema.artifacts.id, fileName: schema.artifacts.fileName, kind: schema.artifacts.kind, source: schema.artifacts.source }).from(schema.artifacts).orderBy(desc(schema.artifacts.id)).limit(12);
+  const catalog = tools.map((t) => `- ${t.name}: ${t.description} Example input: ${JSON.stringify(t.example)}`).join('\n');
+  try {
+    const res = await generate({
+      system: `You are the planner of the AI employee "${ex.agentId}" in a PKM-PI student team. Turn the request into a short executable plan using ONLY these tools. Do not answer the request yourself. Never invent data; when an essential input is missing (e.g. no file uploaded, unclear target), return "missing" with one clear question instead of steps. Steps run in order; a step can use earlier outputs via "fromStep"/"use". Always finish with verification steps for files you create. Max ${MAX_STEPS} steps.\n\nTOOLS:\n${catalog}`,
+      prompt: `REQUEST: ${ex.instruction}\n${inputs.length ? `ADDITIONAL INPUT FROM THE TEAM: ${inputs.map((x) => x.text).join(' | ')}\n` : ''}${done.length ? `ALREADY DONE (do not repeat): ${done.map((d) => `${d.stepKey} ${d.tool}: ${d.summary}`).join(' | ')}\n` : ''}CONTEXT: active guideline: ${guide ? `${kbCode(guide.id)} "${guide.title}"` : 'NONE uploaded'}; files: ${files.map((f) => `${artCode(f.id)} ${f.fileName} (${f.kind}, ${f.source})`).join(', ') || 'none'}.\n${pb ? `RECOMMENDED PLAN (adapt if needed): ${JSON.stringify(pb.steps)}\n` : ''}\nReturn ONLY JSON:\n\`\`\`json\n{"goal":"...","steps":[{"id":"s1","tool":"tool.name","input":{},"why":"..."}],"missing":null}\n\`\`\``,
+      maxTokens: 1400,
+    }, { store: dbProviderStore });
+    const j = parseJson(res.text);
+    if (j?.missing && (!Array.isArray(j.steps) || !j.steps.length)) return { missing: String(j.missing).slice(0, 600) };
+    const steps = validateSteps(ex.agentId, j?.steps);
+    if (steps.length) return { goal: String(j.goal ?? pb?.goal ?? 'Task').slice(0, 200), source: 'ai', steps };
+  } catch (e) {
+    if (e instanceof NoProviderAvailableError && !pb) throw e;
+  }
+  if (pb) return { ...pb, source: 'playbook', steps: validateSteps(ex.agentId, pb.steps) };
+  return { missing: 'I could not turn this request into executable steps with my tools. Please describe the deliverable you need (e.g. "a Word report of …" or "an Excel sheet with …").' };
+}
+
+export function validateSteps(agentId: string, raw: any): PlanStep[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PlanStep[] = []; const ids = new Set<string>();
+  for (const s of raw.slice(0, MAX_STEPS)) {
+    const tool = String(s?.tool ?? '');
+    if (!canUseTool(agentId, tool)) continue;
+    const parsed = TOOLS[tool].schema.safeParse(s.input ?? {});
+    if (!parsed.success) continue;
+    let id = String(s.id ?? `s${out.length + 1}`).replace(/[^\w]/g, '').slice(0, 8) || `s${out.length + 1}`;
+    if (ids.has(id)) id = `s${out.length + 1}x`;
+    ids.add(id);
+    out.push({ id, tool, input: parsed.data, why: String(s.why ?? '').slice(0, 200) });
+  }
+  return out;
+}
+function parseJson(text: string): any | null {
+  const m = /```json\s*([\s\S]*?)```/i.exec(text) ?? /(\{[\s\S]*\})/.exec(text);
+  if (!m) return null;
+  try { return JSON.parse(m[1]); } catch { return null; }
+}
+
+// ------------------------------------------------------------------ running
+async function claim(id: number): Promise<Execution | null> {
+  const [ex] = await db.update(schema.executions).set({ lockedUntil: new Date(Date.now() + LEASE_MS), attempts: sql`${schema.executions.attempts} + 1` })
+    .where(and(eq(schema.executions.id, id), inArray(schema.executions.status, RUNNABLE), or(isNull(schema.executions.lockedUntil), lt(schema.executions.lockedUntil, new Date())))).returning();
+  return ex ?? null;
+}
+const release = (id: number) => db.update(schema.executions).set({ lockedUntil: null }).where(eq(schema.executions.id, id));
+
+/** Runs one execution for up to budgetMs. Returns when it is done, paused, or out of time (it will resume later). */
+export async function runSlice(id: number, budgetMs = 200_000) {
+  const t0 = Date.now();
+  const claimed = await claim(id);
+  if (!claimed) return;
+  let ex = claimed;
+  try {
+    if (!ex.startedAt) await patch(ex.id, { startedAt: new Date() });
+    const [agent] = await db.select().from(schema.agents).where(eq(schema.agents.id, ex.agentId));
+    // ---- planning
+    if (!ex.plan) {
+      await patch(ex.id, { status: 'PLANNING' });
+      await setAgentStatus(agent.id, 'WORKING', `${execCode(ex.id)} planning`, null);
+      await event(ex, 'planning', 'understanding the request and planning');
+      const pre = await anyProviderReady();
+      if (!pre.ready && !playbook(ex.agentId, ex.instruction)) return await blockOnProvider(ex, pre.reason);
+      let p;
+      try { p = await makePlan(ex); } catch (e: any) { if (e instanceof NoProviderAvailableError) return await blockOnProvider(ex, e.message); throw e; }
+      if ('missing' in p) {
+        await patch(ex.id, { status: 'WAITING_INPUT', waitingFor: p.missing });
+        await event(ex, 'waiting_input', p.missing);
+        await setAgentStatus(agent.id, 'BLOCKED', `Needs input: ${p.missing.slice(0, 120)}`, null);
+        await tellRequester(ex, `${agent.name} needs more information for ${execCode(ex.id)}: ${p.missing}`);
+        return;
+      }
+      const round = (ex.memory._round ?? 0) + 1;
+      const prevCount = (await db.select({ c: sql<number>`count(*)` }).from(schema.executionSteps).where(eq(schema.executionSteps.executionId, ex.id)))[0]?.c ?? 0;
+      const steps = p.steps.map((s, k) => ({ executionId: ex.id, idx: Number(prevCount) + k, stepKey: s.id, tool: s.tool, input: s.input, summary: s.why, idempotencyKey: `exec:${ex.id}:r${round}:${s.id}` }));
+      await db.insert(schema.executionSteps).values(steps).onConflictDoNothing();
+      await patch(ex.id, { plan: { goal: p.goal, source: p.source, steps: p.steps }, status: 'EXECUTING', memory: { ...ex.memory, _round: round }, cursor: Number(prevCount) });
+      await event(ex, 'planned', `${p.source === 'ai' ? 'AI' : 'playbook'} plan with ${p.steps.length} step(s): ${p.steps.map((s) => s.tool).join(' → ')}`);
+      ex = await getExecution(ex.id);
+    }
+    // ---- executing
+    if (ex.status === 'EXECUTING' || ex.status === 'QUEUED') {
+      for (;;) {
+        if (Date.now() - t0 > budgetMs) { await event(ex, 'checkpoint', 'time slice used; will resume from the next step'); return; }
+        const steps = await db.select().from(schema.executionSteps).where(eq(schema.executionSteps.executionId, ex.id)).orderBy(asc(schema.executionSteps.idx));
+        const next = steps.find((s) => !['done', 'skipped', 'failed'].includes(s.status));
+        if (!next) break;
+        if (next.status === 'waiting_approval') { await waitState(ex, agent, 'WAITING_APPROVAL', `approval #${next.approvalId} for ${next.tool}`); return; }
+        if (next.status === 'waiting_child') {
+          const [child] = await db.select().from(schema.executions).where(eq(schema.executions.id, next.childExecutionId!));
+          if (!child || !TERMINAL.includes(child.status)) { await patch(ex.id, { waitingFor: `${execCode(next.childExecutionId!)} (${child?.agentId})` }); await setAgentStatus(agent.id, 'WORKING', `${execCode(ex.id)} waiting for ${child?.agentId} (${execCode(next.childExecutionId!)})`, null); return; }
+          const files = await db.select().from(schema.artifacts).where(eq(schema.artifacts.executionId, child.id));
+          const ok = child.status === 'COMPLETED';
+          await finishStep(ex, next, ok ? 'done' : 'failed', { agentId: child.agentId, status: child.status, report: child.finalReport, files: files.map((f) => ({ code: artCode(f.id), name: f.fileName, verified: f.verified })) }, `${child.agentId} ${child.status.toLowerCase()} ${execCode(child.id)}${files.length ? ` with ${files.length} file(s)` : ''}`, ok ? null : `delegated run ${child.status}`);
+          ex = await getExecution(ex.id);
+          continue;
+        }
+        const tool = TOOLS[next.tool];
+        const total = steps.length;
+        await db.update(schema.executionSteps).set({ status: 'running', startedAt: new Date() }).where(eq(schema.executionSteps.id, next.id));
+        await setAgentStatus(agent.id, /^(knowledge|research|spreadsheet\.(read|analyze))/.test(next.tool) ? 'RESEARCHING' : 'WORKING', `${execCode(ex.id)} · step ${next.idx + 1}/${total} ${next.tool}`, null);
+        await event(ex, 'step', `step ${next.idx + 1}/${total} ${next.tool} started`);
+        const ctx: ToolCtx = { executionId: ex.id, agentId: ex.agentId, requestedBy: ex.requestedBy, stepKey: next.stepKey, idempotencyKey: next.idempotencyKey, memory: ex.memory, instruction: [ex.instruction, ...(ex.memory._inputs ?? []).map((x: any) => `Tambahan dari ${x.by}: ${x.text}`)].join('\n') };
+        try {
+          if (!tool || !canUseTool(ex.agentId, next.tool)) throw new Error(`Tool ${next.tool} is not allowed for ${ex.agentId}.`);
+          const input = resolveRefs(tool.schema.parse(next.input), ex.memory);
+          const r = await tool.run(input, ctx);
+          if (r.delegate) {
+            const { execution: child } = await createExecution({ agentId: r.delegate.agentId, instruction: r.delegate.instruction, requestedBy: ex.requestedBy, parentId: ex.id, channel: 'internal' });
+            await db.update(schema.executionSteps).set({ status: 'waiting_child', childExecutionId: child.id, summary: `delegated to ${r.delegate.agentId} as ${execCode(child.id)}` }).where(eq(schema.executionSteps.id, next.id));
+            await event(ex, 'delegated', `→ ${r.delegate.agentId} ${execCode(child.id)}: ${r.delegate.instruction.slice(0, 100)}`);
+            continue;
+          }
+          if (r.approval) {
+            const ap = await createApproval({ agentId: ex.agentId, jobId: null, requestedBy: `agent:${ex.agentId}`, domain: r.approval.domain, actionType: 'exec_step', summary: `${execCode(ex.id)}: ${r.approval.summary}`, payload: { executionId: ex.id, stepId: next.id, tool: next.tool, data: r.approval.payload } });
+            await db.update(schema.executionSteps).set({ status: 'waiting_approval', approvalId: ap.id, summary: r.summary, output: r.output }).where(eq(schema.executionSteps.id, next.id));
+            await waitState(ex, agent, 'WAITING_APPROVAL', `approval #${ap.id}: ${r.approval.summary}`);
+            await tellRequester(ex, `${agent.name} needs approval #${ap.id} for ${execCode(ex.id)}: ${r.approval.summary}`, '/approvals');
+            return;
+          }
+          if (r.waitingInput) {
+            await finishStep(ex, next, 'failed', r.output, r.summary, r.waitingInput);
+            await patch(ex.id, { status: 'WAITING_INPUT', waitingFor: r.waitingInput });
+            await event(ex, 'waiting_input', r.waitingInput);
+            await setAgentStatus(agent.id, 'BLOCKED', `Needs input: ${r.waitingInput.slice(0, 120)}`, null);
+            await tellRequester(ex, `${agent.name} paused ${execCode(ex.id)}: ${r.waitingInput}`);
+            return;
+          }
+          await finishStep(ex, next, 'done', r.output, r.summary, null);
+          ex = await getExecution(ex.id);
+        } catch (e: any) {
+          if (e instanceof NoProviderAvailableError) {
+            await db.update(schema.executionSteps).set({ status: 'pending', startedAt: null }).where(eq(schema.executionSteps.id, next.id));
+            return await blockOnProvider(ex, e.message);
+          }
+          const msg = e?.issues ? `invalid input: ${e.issues.map((x: any) => x.message).join('; ')}` : (e?.message ?? String(e));
+          await finishStep(ex, next, 'failed', null, `failed: ${msg}`, msg);
+          await patch(ex.id, { status: 'FAILED', error: `${next.tool}: ${msg}`, finishedAt: new Date() });
+          await event(ex, 'failed', `${next.tool} failed: ${msg}`);
+          await report(await getExecution(ex.id), false);
+          return;
+        }
+      }
+      await patch(ex.id, { status: 'VERIFYING' });
+      ex = await getExecution(ex.id);
+    }
+    // ---- verifying
+    if (ex.status === 'VERIFYING') {
+      await setAgentStatus(agent.id, 'WORKING', `${execCode(ex.id)} verifying results`, null);
+      await event(ex, 'verifying', 'checking all deliverables');
+      const v = await verifyExecution(ex);
+      await patch(ex.id, { verification: v as any });
+      const ok = v.ok;
+      await patch(ex.id, { status: ok ? 'COMPLETED' : 'FAILED', finishedAt: new Date(), error: ok ? null : `verification: ${v.problems.join('; ')}` });
+      await report(await getExecution(ex.id), ok);
+    }
+  } finally {
+    await release(id);
+  }
+}
+
+async function finishStep(ex: Execution, step: Step, status: 'done' | 'failed' | 'skipped', output: any, summary: string, error: string | null) {
+  await db.update(schema.executionSteps).set({ status, output, summary: summary.slice(0, 1000), error, finishedAt: new Date() }).where(eq(schema.executionSteps.id, step.id));
+  if (status === 'done' || output) {
+    const fresh = await getExecution(ex.id);
+    await patch(ex.id, { memory: { ...fresh.memory, [step.stepKey]: output }, cursor: step.idx + 1 });
+  }
+  await event(ex, status === 'done' ? 'step_done' : 'step_failed', `${step.tool}: ${summary}`);
+}
+async function waitState(ex: Execution, agent: { id: string }, status: 'WAITING_APPROVAL', why: string) {
+  await patch(ex.id, { status, waitingFor: why });
+  await setAgentStatus(agent.id, 'WAITING_APPROVAL', `${execCode(ex.id)}: ${why}`.slice(0, 280), null);
+}
+async function blockOnProvider(ex: Execution, reason: string) {
+  await patch(ex.id, { status: 'BLOCKED', waitingFor: 'provider', error: `AI provider unavailable — progress saved, will resume automatically. ${reason}`.slice(0, 900) });
+  await event(ex, 'waiting_provider', 'no free AI provider available; checkpoint saved');
+  await setAgentStatus(ex.agentId, 'IDLE', 'AI provider unavailable — work saved', null);
+}
+
+function resolveRefs(input: any, memory: Record<string, any>): any {
+  if (typeof input === 'string') {
+    const m = /^\$(\w+)\.([\w.]+)$/.exec(input);
+    if (m) return m[2].split('.').reduce((o: any, k) => o?.[k], memory[m[1]]) ?? input;
+    return input;
+  }
+  if (Array.isArray(input)) return input.map((x) => resolveRefs(x, memory));
+  if (input && typeof input === 'object') return Object.fromEntries(Object.entries(input).map(([k, v]) => [k, resolveRefs(v, memory)]));
+  return input;
+}
+
+/** Every generated file is re-opened and checked; unverified files are verified now. */
+async function verifyExecution(ex: Execution) {
+  const problems: string[] = [];
+  const steps = await db.select().from(schema.executionSteps).where(eq(schema.executionSteps.executionId, ex.id));
+  const failed = steps.filter((s) => s.status === 'failed');
+  if (failed.length) problems.push(`${failed.length} step(s) failed: ${failed.map((s) => s.tool).join(', ')}`);
+  const files = await db.select().from(schema.artifacts).where(eq(schema.artifacts.executionId, ex.id));
+  for (const f of files) {
+    if (f.verified) continue;
+    const t = f.kind === 'xlsx' ? TOOLS['spreadsheet.verify'] : f.kind === 'docx' || f.kind === 'md' ? TOOLS['document.verify'] : null;
+    if (!t) continue;
+    const r = await t.run({ artifactId: f.id }, { executionId: ex.id, agentId: ex.agentId, requestedBy: ex.requestedBy, stepKey: 'verify', idempotencyKey: `exec:${ex.id}:verify:${f.id}`, memory: ex.memory, instruction: ex.instruction });
+    if (!r.output?.ok) problems.push(r.summary);
+  }
+  const again = await db.select().from(schema.artifacts).where(eq(schema.artifacts.executionId, ex.id));
+  return { ok: problems.length === 0, problems, files: again.map((f) => ({ code: artCode(f.id), name: f.fileName, verified: f.verified })) };
+}
+
+/** Final report: built from recorded steps, not written by the AI, so it cannot claim work that did not happen. */
+async function report(ex: Execution, ok: boolean) {
+  const [agent] = await db.select().from(schema.agents).where(eq(schema.agents.id, ex.agentId));
+  const steps = await db.select().from(schema.executionSteps).where(eq(schema.executionSteps.executionId, ex.id)).orderBy(asc(schema.executionSteps.idx));
+  const files = await db.select().from(schema.artifacts).where(eq(schema.artifacts.executionId, ex.id));
+  const writeStep = [...steps].reverse().find((s) => s.tool === 'document.write' && s.status === 'done');
+  const pendingHuman: string[] = [];
+  for (const s of steps) {
+    const o: any = s.output;
+    if (s.tool === 'proposal.review' && o?.findings) pendingHuman.push(...o.findings.filter((f: any) => f.severity === 'high').slice(0, 6).map((f: any) => `${f.text}${f.cite ? ` [${f.cite}]` : ''}`));
+    if (s.tool === 'evidence.coverage' && o?.sections) { const miss = o.sections.filter((x: any) => x.state === 'missing').map((x: any) => x.code); if (miss.length) pendingHuman.push(`Evidence missing for section(s): ${miss.join(', ')}`); }
+    if (s.tool === 'spreadsheet.import_preview' && o?.problems?.length) pendingHuman.push(`${o.problems.length} spreadsheet row(s) need correction before import`);
+    if (s.status === 'skipped' && s.error !== 'superseded by re-plan') pendingHuman.push(`Not done: ${s.tool} (${s.error ?? 'skipped'})`);
+  }
+  const lines = [
+    `${ok ? '✅' : '⚠️'} ${execCode(ex.id)} · ${agent.name} · ${ok ? 'selesai & terverifikasi' : ex.status === 'FAILED' ? 'tidak selesai' : ex.status}`,
+    `Permintaan: ${ex.instruction}`,
+    '',
+    'Yang dikerjakan:',
+    ...steps.map((s) => `${s.status === 'done' ? '✓' : s.status === 'failed' ? '✗' : s.status === 'skipped' ? '–' : '…'} ${s.tool} — ${s.summary ?? ''}${s.error && s.status !== 'done' ? ` (${s.error})` : ''}`),
+    '',
+    files.length ? 'File:' : 'File: (tidak ada)',
+    ...files.map((f) => `• ${artCode(f.id)} ${f.fileName} — ${f.verified ? 'terverifikasi' : 'BELUM terverifikasi'}`),
+    ...(pendingHuman.length ? ['', 'Masih perlu tindakan manusia:', ...pendingHuman.slice(0, 12).map((x) => `• ${x}`)] : []),
+    ...(ex.error ? ['', `Masalah: ${ex.error}`] : []),
+    '',
+    'Catatan: hasil AI adalah draf dan perlu ditinjau tim; ini bukan penilaian resmi.',
+  ];
+  const finalReport = lines.join('\n');
+  await patch(ex.id, { finalReport });
+  await event(ex, ok ? 'completed' : 'failed', ok ? `completed with ${files.length} file(s)` : `ended: ${ex.error ?? ex.status}`);
+  await logActivity('agent', ex.agentId, ok ? 'exec.completed' : 'exec.failed', `${execCode(ex.id)} ${ex.instruction.slice(0, 120)}`);
+  await setAgentStatus(ex.agentId, ok ? 'COMPLETED' : 'BLOCKED', ok ? `${execCode(ex.id)} done` : `${execCode(ex.id)}: ${ex.error ?? 'failed'}`.slice(0, 280), null);
+  await tellRequester(ex, `${agent.name} ${ok ? 'finished' : 'could not finish'} ${execCode(ex.id)}`, `/executions/${ex.id}`, { report: finalReport, answer: (writeStep?.output as any)?.markdown ?? null, fileIds: files.map((f) => f.id) });
+  if (ex.parentId) kick();
+}
+
+async function tellRequester(ex: Execution, message: string, link = `/executions/${ex.id}`, full?: { report: string; answer: string | null; fileIds: number[] }) {
+  if (ex.requestedBy && !ex.parentId) await notify(ex.requestedBy, message, link);
+  if (ex.channel === 'telegram' || ex.channel === 'whatsapp') {
+    const { deliverExecutionUpdate } = await import('@/lib/channels/deliver');
+    await deliverExecutionUpdate(ex, message, full).catch((e) => console.error('[exec] channel delivery', e));
+  }
+}
+
+async function settleAgent(agentId: string) {
+  const active = await db.select().from(schema.executions).where(and(eq(schema.executions.agentId, agentId), inArray(schema.executions.status, ['PLANNING', 'EXECUTING', 'VERIFYING'])));
+  if (!active.length) await setAgentStatus(agentId, 'IDLE', '', null);
+}
+
+// ------------------------------------------------------------------ approvals hook (called from decideApproval)
+export async function onExecApproval(approval: typeof schema.approvals.$inferSelect, approved: boolean, decidedBy: string): Promise<string> {
+  const p: any = approval.payload;
+  const [step] = await db.select().from(schema.executionSteps).where(eq(schema.executionSteps.id, Number(p.stepId)));
+  if (!step || step.status !== 'waiting_approval') return 'Step is no longer waiting.';
+  const ex = await getExecution(Number(p.executionId));
+  let note: string;
+  if (approved) {
+    const tool = TOOLS[step.tool];
+    if (!tool?.applyApproved) throw new Error(`Tool ${step.tool} cannot apply approvals.`);
+    const r = await tool.applyApproved(p.data, { executionId: ex.id, decidedBy });
+    await finishStep(ex, step, 'done', r.output, r.summary, null);
+    note = r.summary;
+  } else {
+    await finishStep(ex, step, 'skipped', step.output, `rejected by ${decidedBy}: ${step.summary ?? ''}`, `rejected by ${decidedBy}`);
+    note = 'Step skipped (rejected).';
+  }
+  if (ex.status === 'WAITING_APPROVAL') await patch(ex.id, { status: 'EXECUTING', waitingFor: null });
+  kick();
+  return note;
+}
+
+// ------------------------------------------------------------------ scheduling
+/** Picks runnable executions (parents whose children finished included) and runs them within the time budget. */
+export async function drainExecutions(budgetMs = 230_000) {
+  const t0 = Date.now();
+  const tried = new Set<number>();
+  while (Date.now() - t0 < budgetMs - 5000) {
+    const now = new Date();
+    const cands = await db.select().from(schema.executions).where(and(inArray(schema.executions.status, RUNNABLE), or(isNull(schema.executions.lockedUntil), lt(schema.executions.lockedUntil, now)))).orderBy(asc(schema.executions.id)).limit(20);
+    let picked: Execution | undefined;
+    for (const c of cands) {
+      if (tried.has(c.id)) continue;
+      const waiting = await db.select().from(schema.executionSteps).where(and(eq(schema.executionSteps.executionId, c.id), eq(schema.executionSteps.status, 'waiting_child')));
+      if (waiting.length) {
+        const kids = await db.select().from(schema.executions).where(inArray(schema.executions.id, waiting.map((w) => w.childExecutionId!)));
+        if (!kids.some((k) => TERMINAL.includes(k.status))) { tried.add(c.id); continue; }
+      }
+      picked = c; break;
+    }
+    if (!picked) return;
+    tried.add(picked.id);
+    await runSlice(picked.id, Math.max(20_000, budgetMs - (Date.now() - t0) - 5000)).catch((e) => console.error('[exec] slice', e));
+  }
+}
+
+/** Called by housekeeping: resume runs blocked only by the AI provider once one is available again. */
+export async function execHousekeeping() {
+  const blocked = await db.select().from(schema.executions).where(and(eq(schema.executions.status, 'BLOCKED'), eq(schema.executions.waitingFor, 'provider'))).limit(10);
+  if (blocked.length && (await anyProviderReady()).ready) {
+    for (const b of blocked) { await patch(b.id, { status: b.plan ? 'EXECUTING' : 'QUEUED', waitingFor: null, error: null }); await event(b, 'resumed', 'a free provider is available again; resuming from checkpoint'); }
+  }
+  const runnable = await db.select({ id: schema.executions.id }).from(schema.executions).where(and(inArray(schema.executions.status, RUNNABLE), or(isNull(schema.executions.lockedUntil), lt(schema.executions.lockedUntil, new Date())))).limit(1);
+  return { runnable: runnable.length > 0 };
+}
+
+export function kick() {
+  void (async () => {
+    const { kickWorker } = await import('@/lib/agents/orchestrator');
+    kickWorker();
+  })();
+}

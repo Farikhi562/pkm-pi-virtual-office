@@ -249,10 +249,18 @@ export async function decideApproval(actor: Actor, id: number, approve: boolean)
           await db.update(schema.partnerInteractions).set({ isDraft: false }).where(eq(schema.partnerInteractions.id, p.interactionId));
           resultNote = 'Draft marked as sent. (Send it yourself from your own WhatsApp/Instagram — the app does not send messages.)'; break;
         }
-        default: throw new UserError(`Unknown action ${a.actionType}`);
+        case 'exec_step': { const { onExecApproval } = await import('@/lib/exec/engine'); resultNote = await onExecApproval(a, true, actor.id); break; }
+        default: {
+          const { applyChannelApproval } = await import('@/lib/channels/approvals');
+          const r = await applyChannelApproval(a, actor.id);
+          if (r === null) throw new UserError(`Unknown action ${a.actionType}`);
+          resultNote = r;
+        }
       }
     } catch (e: any) { status = 'failed'; resultNote = e?.message ?? String(e); }
   }
+  if (!approve && a.actionType === 'exec_step') { const { onExecApproval } = await import('@/lib/exec/engine'); resultNote = await onExecApproval(a, false, actor.id).catch((e) => e.message); }
+  if (!approve && a.actionType !== 'exec_step') { const { rejectChannelApproval } = await import('@/lib/channels/approvals'); await rejectChannelApproval(a, actor.id).catch(() => {}); }
   await db.update(schema.approvals).set({ status, decidedBy: actor.id, decidedAt: new Date(), resultNote }).where(eq(schema.approvals.id, id));
   await logActivity('member', actor.id, `approval.${status}`, `#${id} ${a.summary}${resultNote ? ' — ' + resultNote : ''}`);
   publish({ type: 'approval', approvalId: id, status });

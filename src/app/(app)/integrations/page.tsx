@@ -1,0 +1,66 @@
+import { and, eq, isNotNull } from 'drizzle-orm';
+import { db, schema } from '@/db';
+import { requireMember } from '@/lib/auth';
+import { FIELDS, loadIntegration, oauthCallbackUrl, webhookUrl, type IntegrationId } from '@/lib/channels/integrations';
+import { ActionForm, Submit } from '@/components/ActionForm';
+import { Badge, Card, Field, PageHeader } from '@/components/ui';
+import { configureIntegrationAction, integrationOpAction, linkChannelAction } from '../actions3';
+import { fmtDateTime } from '@/lib/util';
+
+export const dynamic = 'force-dynamic';
+const TONE: Record<string, string> = { not_connected: 'gray', configuration_required: 'amber', connected: 'green', permission_incomplete: 'amber', token_expired: 'red', error: 'red' };
+const INFO: Record<IntegrationId, { title: string; what: string; cost: string; setup: string[] }> = {
+  telegram: { title: 'Telegram', what: 'Team command channel: ask agents, assign work, receive reports and files, send documents for the Knowledge Base, approve requests.', cost: 'Telegram Bot API is free.', setup: ['Open @BotFather in Telegram → /newbot → copy the token.', 'Paste the token below and save — the app registers its webhook automatically with a secret token.', 'Each member links their own chat with a one-time code (section "My linked accounts").'] },
+  whatsapp: { title: 'WhatsApp Business (Cloud API)', what: 'Official WhatsApp Business messaging: linked members can send commands and files; messages from partners land in the Omnichannel Center and replies need approval.', cost: 'Meta may charge per conversation/template depending on category and country. Replies inside the 24-hour customer-service window are sent as free-form text; template messages are only used if you enable them below.', setup: ['developers.facebook.com → create a Business app → add WhatsApp.', 'Copy Phone number ID and WABA ID; create a System User token with whatsapp_business_messaging and whatsapp_business_management.', 'Webhook: callback URL and verify token from this card, subscribe to "messages".', 'Add the app secret so incoming webhooks are signature-checked.'] },
+  instagram: { title: 'Instagram (Professional account)', what: 'Publish approved posts through the official API, receive DMs and comments, read insights.', cost: 'Instagram API is free; publishing is limited by Meta (about 100 API posts per 24 h).', setup: ['The account must be Professional (Business or Creator): Instagram app → Settings → Account type.', 'developers.facebook.com → app → add "Instagram" → API setup with Instagram login; copy app ID and secret.', `Add OAuth redirect URI: ${'{callback}'}.`, 'Press "Connect Instagram account" and grant the permissions. Messaging/comments need the webhook (URL + verify token below) and, for other people than app testers, Meta app review.'] },
+  msgraph: { title: 'Microsoft Excel Online (OneDrive)', what: 'Import workbooks from OneDrive and export generated workbooks back. Optional — local upload/download always works.', cost: 'Microsoft Graph is free with a Microsoft account.', setup: ['portal.azure.com → App registrations → New (accounts in any directory + personal accounts).', `Redirect URI (Web): ${'{callback}'}.`, 'Certificates & secrets → new client secret. API permissions: User.Read, Files.ReadWrite, offline_access (delegated).', 'Save client ID/secret here, then press "Connect Microsoft account".'] },
+};
+
+export default async function IntegrationsPage({ searchParams }: { searchParams: Promise<Record<string, string>> }) {
+  const me = await requireMember();
+  const sp = await searchParams;
+  const leader = me.role === 'ADMIN';
+  const all = await Promise.all((['telegram', 'whatsapp', 'instagram', 'msgraph'] as IntegrationId[]).map(loadIntegration));
+  const links = await db.select().from(schema.channelLinks).where(and(eq(schema.channelLinks.memberId, me.id), isNotNull(schema.channelLinks.verifiedAt)));
+  const byId = Object.fromEntries(all.map((x) => [x.id, x]));
+  return (
+    <div className="p-4 md:p-6">
+      <PageHeader title="Integrations" subtitle="Official APIs only. A card shows “connected” only after a live check with the stored credentials succeeded. Secrets are encrypted on the server and never shown again." />
+      {Object.entries(sp).map(([k, v]) => <p key={k} className={`mb-3 text-sm ${v.startsWith('error') ? 'text-rose-300' : 'text-emerald-300'}`}>{k}: {v}</p>)}
+      <Card title="My linked accounts" className="mb-4">
+        <div className="grid gap-4 md:grid-cols-2">
+          <div><div className="mb-1 text-sm">Telegram {links.find((l) => l.channel === 'telegram') ? <Badge tone="green">linked</Badge> : <Badge>not linked</Badge>}</div>
+            <ActionForm action={linkChannelAction} resetOnSuccess={false}><input type="hidden" name="channel" value="telegram" /><button className="btn-ghost" disabled={byId.telegram.status !== 'connected'}>Get Telegram link code</button></ActionForm></div>
+          <div><div className="mb-1 text-sm">WhatsApp {links.find((l) => l.channel === 'whatsapp') ? <Badge tone="green">linked {links.find((l) => l.channel === 'whatsapp')!.externalId}</Badge> : <Badge>not linked</Badge>}</div>
+            <ActionForm action={linkChannelAction} resetOnSuccess={false} className="flex gap-2"><input type="hidden" name="channel" value="whatsapp" /><input className="input" name="phone" placeholder="08xxxxxxxxxx" /><button className="btn-ghost whitespace-nowrap" disabled={byId.whatsapp.status !== 'connected' && byId.whatsapp.status !== 'permission_incomplete'}>Get code</button></ActionForm></div>
+        </div>
+        <p className="mt-2 text-[11px] text-white/35">Only linked team members can use the bots. Unknown Telegram users get a short notice and no project data; unknown WhatsApp/Instagram contacts go to the Omnichannel Center for the team.</p>
+      </Card>
+      <div className="grid gap-4 lg:grid-cols-2">
+        {all.map((c) => { const info = INFO[c.id]; const cb = c.id === 'instagram' || c.id === 'msgraph' ? oauthCallbackUrl(c.id) : ''; return (
+          <Card key={c.id} title={<span className="flex items-center gap-2">{info.title} <Badge tone={TONE[c.status]}>{c.status}</Badge></span>}>
+            <p className="text-sm text-white/70">{info.what}</p>
+            {c.statusDetail && <p className="mt-2 rounded bg-black/20 p-2 text-xs text-white/60">{c.statusDetail}{c.lastCheckAt ? ` · checked ${fmtDateTime(c.lastCheckAt)}` : ''}</p>}
+            <p className="mt-2 text-xs text-amber-200/80">Cost: {info.cost}</p>
+            {(c.id === 'whatsapp' || c.id === 'instagram') && <div className="mt-2 space-y-1 text-xs"><div><span className="text-white/40">Webhook callback URL:</span> <code className="break-all">{webhookUrl(c.id)}</code></div>{leader && c.publicConfig.webhookVerifyToken && <div><span className="text-white/40">Verify token:</span> <code>{c.publicConfig.webhookVerifyToken}</code></div>}<div><span className="text-white/40">Webhook verified by Meta:</span> {c.publicConfig.webhookVerifiedAt ? fmtDateTime(c.publicConfig.webhookVerifiedAt) : 'not yet'}</div></div>}
+            {c.id === 'instagram' && c.publicConfig.lastInsights && <div className="mt-2 text-xs">Insights {fmtDateTime(c.publicConfig.lastInsights.at)}: followers {c.publicConfig.lastInsights.followers}, posts {c.publicConfig.lastInsights.media}, {c.publicConfig.lastInsights.metrics.map((m: any) => `${m.name} ${m.value ?? '—'}`).join(', ')}</div>}
+            <details className="mt-3"><summary className="cursor-pointer text-xs text-white/50">Setup steps</summary><ol className="mt-1 list-decimal space-y-1 pl-4 text-xs text-white/60">{info.setup.map((s, i) => <li key={i}>{s.replace('{callback}', cb)}</li>)}</ol></details>
+            {leader ? <>
+              <ActionForm action={configureIntegrationAction} className="mt-3 space-y-2" resetOnSuccess>
+                <input type="hidden" name="id" value={c.id} />
+                {FIELDS[c.id].map((f) => <Field key={f.key} label={`${f.label}${f.secret && c.secrets[f.key] ? ' (saved — leave empty to keep)' : ''}`}><input className="input" name={f.key} type={f.secret ? 'password' : 'text'} autoComplete="off" defaultValue={f.secret ? '' : (c.publicConfig[f.key] ?? '')} placeholder={f.help} /></Field>)}
+                {c.id === 'whatsapp' && <label className="flex items-center gap-2 text-xs"><input type="checkbox" name="allowTemplates" defaultChecked={!!c.publicConfig.allowTemplates} /> Allow template messages outside the 24-hour window (may be charged by Meta)</label>}
+                <Submit>Save & check</Submit>
+              </ActionForm>
+              <div className="mt-2 flex flex-wrap gap-2">
+                {(c.id === 'instagram' || c.id === 'msgraph') && <a className="btn" href={`/api/channels/${c.id}/connect`}>{c.id === 'instagram' ? 'Connect Instagram account' : 'Connect Microsoft account'}</a>}
+                <ActionForm action={integrationOpAction}><input type="hidden" name="id" value={c.id} /><input type="hidden" name="op" value="check" /><button className="btn-ghost">Check now</button></ActionForm>
+                {c.id === 'instagram' && c.status === 'connected' && <ActionForm action={integrationOpAction}><input type="hidden" name="id" value={c.id} /><input type="hidden" name="op" value="insights" /><button className="btn-ghost">Fetch insights</button></ActionForm>}
+                {c.status !== 'not_connected' && <ActionForm action={integrationOpAction} confirm="Disconnect and delete the stored credentials?"><input type="hidden" name="id" value={c.id} /><input type="hidden" name="op" value="disconnect" /><button className="btn-ghost text-rose-300">Disconnect</button></ActionForm>}
+              </div>
+            </> : <p className="mt-3 text-xs text-white/40">Only the team leader can configure this integration.</p>}
+          </Card>); })}
+      </div>
+    </div>
+  );
+}

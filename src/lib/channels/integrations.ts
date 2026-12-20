@@ -1,0 +1,235 @@
+/**
+ * Official-API integrations: Telegram Bot API, WhatsApp Business Cloud API, Instagram API (Instagram Login), Microsoft Graph (OneDrive/Excel).
+ * Secrets are stored AES-GCM encrypted in the database and never sent to the browser.
+ * A card only says "connected" after a live API call with the stored credentials succeeded.
+ */
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import { eq } from 'drizzle-orm';
+import { db, schema } from '@/db';
+import { decryptSecret, encryptSecret, randomToken } from '@/lib/crypto';
+import { appUrl } from '@/lib/runtime';
+import { logActivity } from '@/lib/audit';
+import { UserError } from '@/lib/services/core';
+import type { Actor } from '@/lib/rbac';
+
+export type IntegrationId = 'telegram' | 'whatsapp' | 'instagram' | 'msgraph';
+export type IntegrationStatus = 'not_connected' | 'configuration_required' | 'connected' | 'permission_incomplete' | 'token_expired' | 'error';
+export const GRAPH = 'https://graph.facebook.com/v21.0';
+export const IG_GRAPH = 'https://graph.instagram.com/v21.0';
+
+/** Fields per integration. secret=true values are encrypted and never shown again. */
+export const FIELDS: Record<IntegrationId, { key: string; label: string; secret?: boolean; help: string; optional?: boolean }[]> = {
+  telegram: [
+    { key: 'botToken', label: 'Bot token', secret: true, help: 'From @BotFather → /newbot. Paste it here only (never in chat).' },
+    { key: 'botUsername', label: 'Bot username', help: 'e.g. PKMPI_HQ_bot (filled automatically after the check).', optional: true },
+  ],
+  whatsapp: [
+    { key: 'phoneNumberId', label: 'Phone number ID', help: 'Meta App → WhatsApp → API Setup.' },
+    { key: 'wabaId', label: 'WhatsApp Business Account ID', help: 'Meta App → WhatsApp → API Setup.' },
+    { key: 'accessToken', label: 'Access token (system user, permanent)', secret: true, help: 'Business settings → System users → generate token with whatsapp_business_messaging + whatsapp_business_management.' },
+    { key: 'appSecret', label: 'Meta app secret', secret: true, help: 'App settings → Basic. Used to verify webhook signatures.' },
+    { key: 'notificationTemplate', label: 'Approved template for proactive notifications (optional)', help: 'Only used when "allow template messages" is switched on. Template messages may be charged by Meta.', optional: true },
+  ],
+  instagram: [
+    { key: 'appId', label: 'Instagram app ID', help: 'Meta App → Instagram → API setup with Instagram login.' },
+    { key: 'appSecret', label: 'Instagram app secret', secret: true, help: 'Same page. Used for OAuth and webhook signatures.' },
+  ],
+  msgraph: [
+    { key: 'clientId', label: 'Azure app (client) ID', help: 'portal.azure.com → App registrations → New registration (personal + work accounts).' },
+    { key: 'clientSecret', label: 'Client secret', secret: true, help: 'Certificates & secrets → New client secret.' },
+    { key: 'tenant', label: 'Tenant', help: '"common" for personal OneDrive and school accounts.', optional: true },
+  ],
+};
+
+export const webhookUrl = (id: IntegrationId) => `${appUrl()}/api/channels/${id}`;
+export const oauthCallbackUrl = (id: 'instagram' | 'msgraph') => `${appUrl()}/api/channels/${id}/callback`;
+
+export interface Loaded { id: IntegrationId; status: IntegrationStatus; statusDetail: string; publicConfig: Record<string, any>; secrets: Record<string, string>; lastCheckAt: Date | null }
+
+export async function loadIntegration(id: IntegrationId): Promise<Loaded> {
+  const [row] = await db.select().from(schema.integrations).where(eq(schema.integrations.id, id));
+  if (!row) return { id, status: 'not_connected', statusDetail: '', publicConfig: {}, secrets: {}, lastCheckAt: null };
+  let secrets: Record<string, string> = {};
+  try { secrets = row.configEnc ? JSON.parse(decryptSecret(row.configEnc)) : {}; } catch { secrets = {}; }
+  return { id, status: row.status as IntegrationStatus, statusDetail: row.statusDetail, publicConfig: row.publicConfig, secrets, lastCheckAt: row.lastCheckAt };
+}
+
+async function store(id: IntegrationId, v: { secrets?: Record<string, string>; publicConfig?: Record<string, any>; status?: IntegrationStatus; statusDetail?: string; by?: string; checked?: boolean }) {
+  const cur = await loadIntegration(id);
+  const secrets = v.secrets ? { ...cur.secrets, ...v.secrets } : cur.secrets;
+  const publicConfig = v.publicConfig ? { ...cur.publicConfig, ...v.publicConfig } : cur.publicConfig;
+  const values = {
+    id, configEnc: Object.keys(secrets).length ? encryptSecret(JSON.stringify(secrets)) : null, publicConfig,
+    status: v.status ?? cur.status, statusDetail: (v.statusDetail ?? cur.statusDetail).slice(0, 1000), updatedBy: v.by ?? null, updatedAt: new Date(),
+    ...(v.checked ? { lastCheckAt: new Date() } : {}),
+  };
+  await db.insert(schema.integrations).values(values).onConflictDoUpdate({ target: schema.integrations.id, set: values });
+}
+export const setStatus = (id: IntegrationId, status: IntegrationStatus, statusDetail: string, extra: Record<string, any> = {}) => store(id, { status, statusDetail, publicConfig: extra, checked: true });
+export const savePublic = (id: IntegrationId, publicConfig: Record<string, any>) => store(id, { publicConfig });
+export const saveSecrets = (id: IntegrationId, secrets: Record<string, string>) => store(id, { secrets });
+
+export async function configureIntegration(actor: Actor, id: IntegrationId, values: Record<string, string | undefined>, flags: Record<string, boolean> = {}) {
+  if (actor.role !== 'ADMIN') throw new UserError('Only the team leader can configure integrations.');
+  const fields = FIELDS[id];
+  const secrets: Record<string, string> = {}; const pub: Record<string, any> = { ...flags };
+  for (const f of fields) {
+    const v = values[f.key]?.trim();
+    if (!v) continue;
+    if (f.secret) secrets[f.key] = v; else pub[f.key] = v;
+  }
+  const cur = await loadIntegration(id);
+  if (!cur.publicConfig.webhookVerifyToken) pub.webhookVerifyToken = randomToken(18);
+  if (id === 'telegram' && !cur.secrets.webhookSecret) secrets.webhookSecret = randomToken(24);
+  await store(id, { secrets, publicConfig: pub, by: actor.id });
+  const after = await loadIntegration(id);
+  const missing = fields.filter((f) => !f.optional && !(f.secret ? after.secrets[f.key] : after.publicConfig[f.key]));
+  await logActivity('member', actor.id, 'integration.configure', `${id}: ${Object.keys(values).filter((k) => values[k]).join(', ')} updated (secret values not logged)`);
+  if (missing.length) { await setStatus(id, 'configuration_required', `Missing: ${missing.map((m) => m.label).join(', ')}`); return; }
+  await checkIntegration(id);
+}
+
+export async function disconnectIntegration(actor: Actor, id: IntegrationId) {
+  if (actor.role !== 'ADMIN') throw new UserError('Only the team leader can disconnect integrations.');
+  const cur = await loadIntegration(id);
+  if (id === 'telegram' && cur.secrets.botToken) await tg(cur.secrets.botToken, 'deleteWebhook', {}).catch(() => {});
+  await db.delete(schema.integrations).where(eq(schema.integrations.id, id));
+  await logActivity('member', actor.id, 'integration.disconnect', id);
+}
+
+// ------------------------------------------------------------------ HTTP helpers
+export async function tg(token: string, method: string, body: any) {
+  const r = await fetch(`https://api.telegram.org/bot${token}/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(20000) });
+  const j: any = await r.json().catch(() => ({}));
+  if (!j.ok) throw Object.assign(new Error(`Telegram ${method}: ${j.description ?? r.status}`), { code: j.error_code ?? r.status });
+  return j.result;
+}
+export async function meta(url: string, init: RequestInit & { token?: string } = {}) {
+  const headers: Record<string, string> = { ...(init.headers as any) };
+  if (init.token) headers.authorization = `Bearer ${init.token}`;
+  const r = await fetch(url, { ...init, headers, signal: AbortSignal.timeout(25000) });
+  const j: any = await r.json().catch(() => ({}));
+  if (!r.ok || j.error) {
+    const e = j.error ?? {};
+    throw Object.assign(new Error(`${e.message ?? `HTTP ${r.status}`}${e.code ? ` (code ${e.code})` : ''}`), { code: e.code, subcode: e.error_subcode, status: r.status });
+  }
+  return j;
+}
+/** Meta error codes → card status. 190 = invalid/expired token; 10 / 200-299 = permission missing. */
+export function metaStatus(e: any): IntegrationStatus { const c = Number(e?.code); return c === 190 ? 'token_expired' : c === 10 || (c >= 200 && c < 300) ? 'permission_incomplete' : 'error'; }
+
+/** X-Hub-Signature-256 = "sha256=" + HMAC-SHA256(appSecret, raw body). */
+export function verifyMetaSignature(raw: string, header: string | null, appSecret: string | undefined) {
+  if (!header || !appSecret) return false;
+  const expected = 'sha256=' + createHmac('sha256', appSecret).update(raw, 'utf8').digest('hex');
+  const a = Buffer.from(expected), b = Buffer.from(header);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// ------------------------------------------------------------------ live checks
+export async function checkIntegration(id: IntegrationId): Promise<Loaded> {
+  const c = await loadIntegration(id);
+  try {
+    if (id === 'telegram') {
+      if (!c.secrets.botToken) { await setStatus(id, 'configuration_required', 'Bot token missing.'); return loadIntegration(id); }
+      const me = await tg(c.secrets.botToken, 'getMe', {});
+      await tg(c.secrets.botToken, 'setWebhook', { url: webhookUrl('telegram'), secret_token: c.secrets.webhookSecret, allowed_updates: ['message'], drop_pending_updates: false });
+      const info = await tg(c.secrets.botToken, 'getWebhookInfo', {});
+      if (info.url !== webhookUrl('telegram')) { await setStatus(id, 'error', `Webhook not registered (Telegram reports ${info.url || 'none'}).`); return loadIntegration(id); }
+      await setStatus(id, 'connected', `@${me.username} · webhook ${info.url}${info.last_error_message ? ` · last delivery error: ${info.last_error_message}` : ''}`, { botUsername: me.username, pending: info.pending_update_count });
+    } else if (id === 'whatsapp') {
+      if (!c.publicConfig.phoneNumberId || !c.secrets.accessToken) { await setStatus(id, 'configuration_required', 'Phone number ID and access token are required.'); return loadIntegration(id); }
+      const p = await meta(`${GRAPH}/${c.publicConfig.phoneNumberId}?fields=display_phone_number,verified_name,quality_rating,code_verification_status`, { token: c.secrets.accessToken });
+      const missing: string[] = [];
+      if (!c.secrets.appSecret) missing.push('app secret (needed to verify webhook signatures)');
+      if (!c.publicConfig.webhookVerifiedAt) missing.push(`webhook not yet verified by Meta (callback URL ${webhookUrl('whatsapp')}, verify token shown on this page)`);
+      await setStatus(id, missing.length ? 'permission_incomplete' : 'connected', `${p.verified_name} ${p.display_phone_number} · quality ${p.quality_rating ?? 'n/a'}${missing.length ? ` · still needed: ${missing.join('; ')}` : ''}`, { displayPhone: p.display_phone_number, verifiedName: p.verified_name });
+    } else if (id === 'instagram') {
+      if (!c.publicConfig.appId || !c.secrets.appSecret) { await setStatus(id, 'configuration_required', 'App ID and app secret are required.'); return loadIntegration(id); }
+      if (!c.secrets.accessToken) { await setStatus(id, 'configuration_required', 'Press "Connect Instagram account" to sign in with the Instagram Professional account.'); return loadIntegration(id); }
+      const me = await meta(`${IG_GRAPH}/me?fields=user_id,username,account_type&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
+      if (!['BUSINESS', 'MEDIA_CREATOR'].includes(me.account_type)) { await setStatus(id, 'permission_incomplete', `@${me.username} is a ${me.account_type} account. Convert it to a Professional (Business or Creator) account in the Instagram app.`); return loadIntegration(id); }
+      const caps: Record<string, boolean> = {};
+      const tryCap = async (k: string, url: string) => { try { await meta(url); caps[k] = true; } catch { caps[k] = false; } };
+      await tryCap('publish', `${IG_GRAPH}/${me.user_id}/content_publishing_limit?access_token=${encodeURIComponent(c.secrets.accessToken)}`);
+      await tryCap('messages', `${IG_GRAPH}/${me.user_id}/conversations?platform=instagram&limit=1&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
+      await tryCap('insights', `${IG_GRAPH}/${me.user_id}/insights?metric=reach&period=day&metric_type=total_value&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
+      const lacking = Object.entries(caps).filter(([, v]) => !v).map(([k]) => k);
+      const exp = c.publicConfig.tokenExpiresAt ? new Date(c.publicConfig.tokenExpiresAt) : null;
+      await setStatus(id, lacking.length ? 'permission_incomplete' : 'connected', `@${me.username} (${me.account_type})${lacking.length ? ` · not granted: ${lacking.join(', ')}` : ' · publish, messages and insights available'}${exp ? ` · token valid until ${exp.toISOString().slice(0, 10)}` : ''}`, { username: me.username, igUserId: me.user_id, capabilities: caps });
+    } else if (id === 'msgraph') {
+      if (!c.publicConfig.clientId || !c.secrets.clientSecret) { await setStatus(id, 'configuration_required', 'Client ID and client secret are required.'); return loadIntegration(id); }
+      if (!c.secrets.refreshToken) { await setStatus(id, 'configuration_required', 'Press "Connect Microsoft account" to sign in.'); return loadIntegration(id); }
+      const token = await graphToken();
+      const me = await meta('https://graph.microsoft.com/v1.0/me?$select=displayName,userPrincipalName', { token });
+      await meta('https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType', { token });
+      await setStatus(id, 'connected', `${me.displayName} (${me.userPrincipalName}) · OneDrive reachable`, { account: me.userPrincipalName });
+    }
+  } catch (e: any) {
+    const status: IntegrationStatus = id === 'telegram' ? (Number(e.code) === 401 ? 'token_expired' : 'error') : id === 'msgraph' ? (/invalid_grant|expired/i.test(e.message) ? 'token_expired' : 'error') : metaStatus(e);
+    await setStatus(id, status, String(e.message ?? e).slice(0, 500));
+  }
+  return loadIntegration(id);
+}
+
+// ------------------------------------------------------------------ OAuth (Instagram Login, Microsoft identity platform)
+export async function oauthStart(id: 'instagram' | 'msgraph', memberId: string) {
+  const c = await loadIntegration(id);
+  const state = `${randomToken(16)}.${memberId}`;
+  await savePublic(id, { oauthState: state, oauthStateAt: Date.now() });
+  if (id === 'instagram') {
+    if (!c.publicConfig.appId) throw new UserError('Save the Instagram app ID and secret first.');
+    const scope = 'instagram_business_basic,instagram_business_content_publish,instagram_business_manage_messages,instagram_business_manage_comments,instagram_business_manage_insights';
+    return `https://www.instagram.com/oauth/authorize?enable_fb_login=0&force_authentication=1&client_id=${encodeURIComponent(c.publicConfig.appId)}&redirect_uri=${encodeURIComponent(oauthCallbackUrl('instagram'))}&response_type=code&scope=${scope}&state=${encodeURIComponent(state)}`;
+  }
+  if (!c.publicConfig.clientId) throw new UserError('Save the Azure client ID and secret first.');
+  const tenant = c.publicConfig.tenant || 'common';
+  return `https://login.microsoftonline.com/${tenant}/oauth2/v2.0/authorize?client_id=${encodeURIComponent(c.publicConfig.clientId)}&response_type=code&redirect_uri=${encodeURIComponent(oauthCallbackUrl('msgraph'))}&response_mode=query&scope=${encodeURIComponent('offline_access User.Read Files.ReadWrite')}&state=${encodeURIComponent(state)}`;
+}
+
+export async function oauthFinish(id: 'instagram' | 'msgraph', code: string, state: string) {
+  const c = await loadIntegration(id);
+  if (!c.publicConfig.oauthState || c.publicConfig.oauthState !== state || Date.now() - Number(c.publicConfig.oauthStateAt ?? 0) > 15 * 60_000) throw new UserError('Sign-in link expired or invalid. Start again from the Integrations page.');
+  const memberId = state.split('.').pop()!;
+  if (id === 'instagram') {
+    const form = new URLSearchParams({ client_id: c.publicConfig.appId, client_secret: c.secrets.appSecret, grant_type: 'authorization_code', redirect_uri: oauthCallbackUrl('instagram'), code });
+    const short = await meta('https://api.instagram.com/oauth/access_token', { method: 'POST', body: form });
+    const long = await meta(`https://graph.instagram.com/access_token?grant_type=ig_exchange_token&client_secret=${encodeURIComponent(c.secrets.appSecret)}&access_token=${encodeURIComponent(short.access_token)}`);
+    await saveSecrets(id, { accessToken: long.access_token });
+    await savePublic(id, { oauthState: null, tokenExpiresAt: new Date(Date.now() + Number(long.expires_in ?? 5184000) * 1000).toISOString(), grantedPermissions: short.permissions ?? null });
+  } else {
+    const tenant = c.publicConfig.tenant || 'common';
+    const form = new URLSearchParams({ client_id: c.publicConfig.clientId, client_secret: c.secrets.clientSecret, grant_type: 'authorization_code', redirect_uri: oauthCallbackUrl('msgraph'), code, scope: 'offline_access User.Read Files.ReadWrite' });
+    const r = await fetch(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`, { method: 'POST', body: form });
+    const j: any = await r.json();
+    if (!j.refresh_token) throw new UserError(`Microsoft sign-in failed: ${j.error_description ?? j.error ?? r.status}`);
+    await saveSecrets(id, { refreshToken: j.refresh_token });
+    await savePublic(id, { oauthState: null });
+  }
+  await logActivity('member', memberId, 'integration.oauth', `${id} account connected`);
+  return checkIntegration(id);
+}
+
+/** Instagram long-lived tokens last 60 days; refresh when older than 7 days (called from housekeeping). */
+export async function refreshInstagramToken() {
+  const c = await loadIntegration('instagram');
+  if (!c.secrets.accessToken || !c.publicConfig.tokenExpiresAt) return;
+  const left = new Date(c.publicConfig.tokenExpiresAt).getTime() - Date.now();
+  if (left > 50 * 86400000) return;
+  try {
+    const r = await meta(`https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
+    await saveSecrets('instagram', { accessToken: r.access_token });
+    await savePublic('instagram', { tokenExpiresAt: new Date(Date.now() + Number(r.expires_in) * 1000).toISOString() });
+  } catch (e: any) { if (left < 0) await setStatus('instagram', 'token_expired', `Token expired: ${e.message}`); }
+}
+
+export async function graphToken() {
+  const c = await loadIntegration('msgraph');
+  const tenant = c.publicConfig.tenant || 'common';
+  const form = new URLSearchParams({ client_id: c.publicConfig.clientId, client_secret: c.secrets.clientSecret, grant_type: 'refresh_token', refresh_token: c.secrets.refreshToken, scope: 'offline_access User.Read Files.ReadWrite' });
+  const r = await fetch(`https://login.microsoftonline.com/${tenant}/oauth2/v2.0/token`, { method: 'POST', body: form, signal: AbortSignal.timeout(20000) });
+  const j: any = await r.json();
+  if (!j.access_token) throw new Error(`Microsoft token refresh failed: ${j.error_description ?? j.error}`);
+  if (j.refresh_token && j.refresh_token !== c.secrets.refreshToken) await saveSecrets('msgraph', { refreshToken: j.refresh_token });
+  return j.access_token as string;
+}

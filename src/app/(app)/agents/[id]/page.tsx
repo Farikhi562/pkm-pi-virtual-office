@@ -10,6 +10,8 @@ import { LiveRefresh } from '@/components/LiveRefresh';
 import { askAgentAction, retryJobAction } from '../../actions';
 import { fmtDateTime, jobCode } from '@/lib/util';
 import { db, schema } from '@/db';
+import { toolsFor } from '@/lib/exec/tools';
+import { desc as descO, eq as eqO } from 'drizzle-orm';
 import { eq, desc } from 'drizzle-orm';
 
 export const dynamic = 'force-dynamic';
@@ -46,8 +48,17 @@ export default async function AgentPage({ params }: { params: Promise<{ id: stri
             <Submit className="w-full">Queue job</Submit>
           </ActionForm> : <p className="text-sm text-white/50">Your role cannot use this agent.</p>}
           <div className="mt-4 text-xs text-white/50">Capabilities: {d.agent.capabilities.join(', ')}</div>
+          <div className="mt-2 text-xs text-white/50">Allowed tools ({toolsFor(d.agent.id).length}): <span className="font-mono text-white/40">{toolsFor(d.agent.id).map((t) => t.name).join(' · ')}</span></div>
+          <Link className="mt-3 inline-block text-xs text-sky-300" href="/executions">Assign multi-step work in the Execution Center →</Link>
+          <ExecQueue agentId={d.agent.id} />
         </Card>
       </div>
     </div>
   );
+}
+
+async function ExecQueue({ agentId }: { agentId: string }) {
+  const rows = await db.select().from(schema.executions).where(eqO(schema.executions.agentId, agentId)).orderBy(descO(schema.executions.id)).limit(10);
+  if (!rows.length) return null;
+  return <div className="mt-3"><div className="mb-1 text-xs text-white/50">Execution queue</div><ul className="space-y-1 text-xs">{rows.map((r) => <li key={r.id}><Link className="text-sky-300" href={`/executions/${r.id}`}>EXEC-{String(r.id).padStart(3, '0')}</Link> <Badge>{r.status}</Badge> <span className="text-white/60">{r.instruction.slice(0, 70)}</span></li>)}</ul></div>;
 }

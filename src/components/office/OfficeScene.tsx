@@ -1,15 +1,17 @@
 'use client';
 import type React from 'react';
-import { useEffect, useMemo, useRef } from 'react';
+import { Suspense, lazy, useEffect, useMemo, useRef } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Environment, Lightformer, OrbitControls, RoundedBox } from '@react-three/drei';
-import { EffectComposer, N8AO } from '@react-three/postprocessing';
 import * as THREE from 'three';
 import { ROOMS, workstation, MEETING_TABLE, MEETING_SEATS, LOUNGE_SPOTS, type Room, type V2 } from '@/lib/office/layout';
 import { Character, type IdleHub, type OfficeAgent, type Quality } from './Character';
 import { paintBoard, paintMeeting, paintMonitor, paintProjectWall, paintSign, surface, useScreen, type Wall } from './textures';
 
 export type ViewMode = 'overview' | 'agent' | 'workstation' | 'meeting';
+export interface PerfReport { fps: number; dpr: number; recommend: Quality | null; frames: number }
+const AO = lazy(() => import('./AO'));
+type Hub = IdleHub & { pos: Map<string, V2>; active: Set<string>; camBusy: boolean };
 
 export interface SceneData {
   recentEvents?: { id: number; agentId: string; type: string; message: string; at: string }[];
@@ -41,15 +43,15 @@ const M = {
 const mat = (kind: Parameters<typeof surface>[0], repeat: [number, number], extra: Partial<THREE.MeshStandardMaterialParameters> = {}) =>
   new THREE.MeshStandardMaterial({ map: surface(kind, repeat), roughness: kind === 'marble' ? 0.25 : kind.startsWith('carpet') ? 0.95 : kind === 'concrete' ? 0.85 : 0.55, ...extra });
 
-export function OfficeScene({ data, selected, onSelect, focusRoom, onRoom, view, quality, paused }: {
+export function OfficeScene({ data, selected, onSelect, focusRoom, onRoom, view, quality, paused, onPerf }: {
   data: SceneData; selected: string | null; onSelect: (id: string) => void; focusRoom: string | null; onRoom: (id: string) => void;
-  view: ViewMode; quality: Quality; paused: boolean;
+  view: ViewMode; quality: Quality; paused: boolean; onPerf?: (r: PerfReport) => void;
 }) {
-  const hub = useMemo<IdleHub & { pos: Map<string, V2> }>(() => ({ idle: new Map(), pairs: 0, pos: new Map() }), []);
+  const hub = useMemo<Hub>(() => ({ idle: new Map(), pairs: 0, pos: new Map(), active: new Set(), camBusy: false }), []);
   const q = Q[quality];
   const wallKey = useMemo(() => JSON.stringify(data.wall ?? null) + JSON.stringify(data.stats) + data.provider.ready, [data.wall, data.stats, data.provider.ready]);
   return (
-    <Canvas key={quality} shadows={q.shadow ? 'soft' : false} dpr={q.dpr} frameloop={paused ? 'never' : 'always'} camera={{ position: [0, 21, 21], fov: 45, near: 0.1, far: 160 }}
+    <Canvas key={quality} shadows={q.shadow ? 'soft' : false} dpr={q.dpr[1]} frameloop={paused ? 'never' : 'demand'} camera={{ position: [0, 21, 21], fov: 45, near: 0.1, far: 160 }}
       gl={{ antialias: quality !== 'performance', powerPreference: 'high-performance' }} onPointerMissed={() => onSelect('')}>
       <color attach="background" args={['#101216']} />
       <Environment resolution={q.env} frames={1}>
@@ -87,7 +89,8 @@ export function OfficeScene({ data, selected, onSelect, focusRoom, onRoom, view,
       {data.agents.map((a) => <Character key={a.id} agent={a} selected={selected === a.id} onSelect={onSelect} hub={hub} quality={quality} />)}
 
       <CameraRig focusRoom={focusRoom} focusAgent={selected} view={view} hub={hub} />
-      {q.ao && <EffectComposer multisampling={0} enableNormalPass={false}><N8AO aoRadius={1.1} distanceFalloff={0.6} intensity={2.2} quality="medium" halfRes /></EffectComposer>}
+      <RenderDriver hub={hub} quality={quality} onPerf={onPerf} />
+      {q.ao && <Suspense fallback={null}><AO /></Suspense>}
     </Canvas>
   );
 }
@@ -96,7 +99,7 @@ export function OfficeScene({ data, selected, onSelect, focusRoom, onRoom, view,
 const ease = (t: number) => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
 const BOUNDS = { pos: { x: [-34, 34], y: [0.9, 72], z: [-14.6, 52] }, tgt: { x: [-22.5, 22.5], y: [0, 4], z: [-14.8, 15.5] } };
 
-function CameraRig({ focusRoom, focusAgent, view, hub }: { focusRoom: string | null; focusAgent: string | null; view: ViewMode; hub: { pos: Map<string, V2> } }) {
+function CameraRig({ focusRoom, focusAgent, view, hub }: { focusRoom: string | null; focusAgent: string | null; view: ViewMode; hub: Hub }) {
   const controls = useRef<any>(null);
   const { camera, size } = useThree();
   const anim = useRef<{ fromP: THREE.Vector3; fromT: THREE.Vector3; toP: THREE.Vector3; toT: THREE.Vector3; t: number } | null>(null);
@@ -132,6 +135,7 @@ function CameraRig({ focusRoom, focusAgent, view, hub }: { focusRoom: string | n
   useFrame((_, dt) => {
     const c = controls.current; if (!c) return;
     const a = anim.current;
+    hub.camBusy = !!a;
     if (a) {
       a.t = Math.min(1, a.t + dt / 1.5);
       if (follow.current) { const p = hub.pos.get(follow.current); if (p) { const d = new THREE.Vector3(p[0], 1.1, p[1]).sub(a.toT); a.toT.add(d); a.toP.add(d); } }
@@ -141,13 +145,57 @@ function CameraRig({ focusRoom, focusAgent, view, hub }: { focusRoom: string | n
     } else if (follow.current) {
       // Keep the selected agent in frame while they walk (the user can still orbit).
       const p = hub.pos.get(follow.current);
-      if (p) { const d = new THREE.Vector3(p[0], 1.1, p[1]).sub(c.target).multiplyScalar(1 - Math.exp(-dt * 3)); c.target.add(d); camera.position.add(d); }
+      if (p) { const d = new THREE.Vector3(p[0], 1.1, p[1]).sub(c.target); hub.camBusy = d.lengthSq() > 0.0004; d.multiplyScalar(1 - Math.exp(-dt * 3)); c.target.add(d); camera.position.add(d); }
     }
     clamp(camera.position, BOUNDS.pos); clamp(c.target, BOUNDS.tgt);
     c.update();
   });
   return <OrbitControls ref={controls} makeDefault enableDamping dampingFactor={0.08} maxPolarAngle={1.47} minDistance={3} maxDistance={75} onStart={() => { anim.current = null; }} />;
 }
+/**
+ * Demand-based rendering: full frame rate only while something moves (characters walking, camera transitions, user input);
+ * otherwise a low idle rate for subtle animations. Also adapts the pixel ratio to the measured frame rate and recommends a profile.
+ */
+const IDLE_FPS: Record<Quality, number> = { high: 30, balanced: 20, performance: 12 };
+function RenderDriver({ hub, quality, onPerf }: { hub: Hub; quality: Quality; onPerf?: (r: PerfReport) => void }) {
+  const { invalidate, gl, setDpr } = useThree();
+  const frames = useRef(0);
+  useFrame(() => { frames.current++; (window as any).__officeFrames = ((window as any).__officeFrames ?? 0) + 1; });
+  useEffect(() => {
+    const [minDpr, maxDpr] = Q[quality].dpr;
+    let dpr = maxDpr; let raf = 0; let last = 0; let lastInput = performance.now();
+    let winStart = performance.now(), winFrames = 0, slow = 0, fast = 0, lastReport = 0;
+    const mark = () => { lastInput = performance.now(); invalidate(); };
+    const el = gl.domElement;
+    const evs = ['pointerdown', 'pointermove', 'wheel', 'touchstart', 'touchmove'];
+    evs.forEach((e) => el.addEventListener(e, mark, { passive: true }));
+    if (quality === 'balanced') gl.shadowMap.autoUpdate = false;
+    let n = 0;
+    const loop = (now: number) => {
+      raf = requestAnimationFrame(loop);
+      const active = hub.active.size > 0 || hub.camBusy || now - lastInput < 1500;
+      if (active || now - last >= 1000 / IDLE_FPS[quality]) {
+        if (quality === 'balanced' && (n++ % 3 === 0 || !active)) gl.shadowMap.needsUpdate = true;
+        invalidate(); last = now; if (active) winFrames++;
+      }
+      // Measure only while rendering at full rate, in 2-second windows.
+      if (!active) { winStart = now; winFrames = 0; return; }
+      if (now - winStart >= 2000) {
+        const fps = (winFrames * 1000) / (now - winStart);
+        if (fps < 45 && dpr > minDpr) { dpr = Math.max(minDpr, dpr - 0.25); setDpr(dpr); }
+        else if (fps > 58 && dpr < maxDpr) { dpr = Math.min(maxDpr, dpr + 0.25); setDpr(dpr); }
+        slow = fps < (quality === 'high' ? 40 : 28) ? slow + 1 : 0; fast = fps > 58 ? fast + 1 : 0;
+        const recommend: Quality | null = slow >= 2 ? (quality === 'high' ? 'balanced' : quality === 'balanced' ? 'performance' : null) : fast >= 4 && quality === 'performance' ? 'balanced' : null;
+        if (onPerf && (now - lastReport > 4000 || recommend)) { onPerf({ fps: Math.round(fps), dpr, recommend, frames: frames.current }); lastReport = now; }
+        winStart = now; winFrames = 0;
+      }
+    };
+    raf = requestAnimationFrame(loop);
+    return () => { cancelAnimationFrame(raf); evs.forEach((e) => el.removeEventListener(e, mark)); gl.shadowMap.autoUpdate = true; };
+  }, [gl, hub, invalidate, onPerf, quality, setDpr]);
+  return null;
+}
+
 function clamp(v: THREE.Vector3, b: { x: number[]; y: number[]; z: number[] }) {
   v.x = THREE.MathUtils.clamp(v.x, b.x[0], b.x[1]); v.y = THREE.MathUtils.clamp(v.y, b.y[0], b.y[1]); v.z = THREE.MathUtils.clamp(v.z, b.z[0], b.z[1]);
 }
@@ -566,7 +614,31 @@ function Plant({ x, z, small, y = 0 }: { x: number; z: number; small?: boolean; 
     </group>
   );
 }
+/** Floor plants: two instanced meshes (pots + leaves) instead of ~180 separate meshes. */
 function Plants() {
   const spots: V2[] = [[-22.2, -7.4], [-4.5, -7.6], [4.5, -7.6], [22.2, -7.4], [-9.4, 14.4], [9.4, 14.4], [-4.4, 9.0], [4.4, 9.0], [-5.6, 2.4], [5.6, 2.4], [-21.4, -4.4], [21.4, -4.4], [-12.8, -14.3], [12.6, -14.3]];
-  return <group>{spots.map(([x, z], i) => <Plant key={i} x={x} z={z} />)}</group>;
+  const pots = useRef<THREE.InstancedMesh>(null!); const leaves = useRef<THREE.InstancedMesh>(null!);
+  const LEAVES = 11;
+  useEffect(() => {
+    const m = new THREE.Matrix4(); const q = new THREE.Quaternion(); const e = new THREE.Euler(); const col = new THREE.Color();
+    spots.forEach(([x, z], i) => {
+      pots.current.setMatrixAt(i, m.compose(new THREE.Vector3(x, 0.28, z), q.identity(), new THREE.Vector3(1, 1, 1)));
+      for (let k = 0; k < LEAVES; k++) {
+        const a = (k / LEAVES) * Math.PI * 2 + (k % 2) * 0.3, tilt = 0.25 + (k % 3) * 0.18, h = 0.5 + (k % 4) * 0.12;
+        const local = new THREE.Vector3(0, h * 0.5, 0.06 + tilt * 0.25).applyEuler(new THREE.Euler(0, a, 0));
+        q.setFromEuler(e.set(tilt, a, 0, 'YXZ'));
+        leaves.current.setMatrixAt(i * LEAVES + k, m.compose(new THREE.Vector3(x + local.x, 0.56 + local.y, z + local.z), q, new THREE.Vector3(0.09, h * 0.55, 0.018)));
+        leaves.current.setColorAt(i * LEAVES + k, col.set(k % 2 ? '#3f7a4a' : '#4f9358'));
+      }
+    });
+    pots.current.instanceMatrix.needsUpdate = true; leaves.current.instanceMatrix.needsUpdate = true;
+    if (leaves.current.instanceColor) leaves.current.instanceColor.needsUpdate = true;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+  return (
+    <group>
+      <instancedMesh ref={pots} args={[undefined as any, undefined as any, spots.length]} castShadow material={M.ceramic}><cylinderGeometry args={[0.26, 0.2, 0.56, 20]} /></instancedMesh>
+      <instancedMesh ref={leaves} args={[undefined as any, undefined as any, spots.length * LEAVES]} castShadow><sphereGeometry args={[1, 10, 8]} /><meshStandardMaterial roughness={0.7} /></instancedMesh>
+    </group>
+  );
 }

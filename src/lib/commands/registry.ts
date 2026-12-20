@@ -371,6 +371,24 @@ export const COMMANDS: CommandSpec[] = [
     const cov = await coverage();
     return ok(`${cov.filter((x) => x.state === 'supported').length}/${cov.length} sections supported by verified evidence`, { table: { columns: ['Section', 'Evidence', 'Verified', 'Missing categories'], rows: cov.map((x) => [x.code, x.state, x.verified, x.missingCategories.map(categoryLabel).join(', ') || '—']) } });
   } },
+  // ---------- 3.0: executions & knowledge ----------
+  { path: ['exec', 'run'], summary: 'Give an AI employee a multi-step assignment (plans, uses tools, saves verified files)', usage: '/exec run <agent> "instruction"', run: async (c) => {
+    const id = agentId(c.args[0]);
+    if (!canUseAgent(actorOf(c.actor), id)) throw new ForbiddenError(`Your role cannot use the ${id} agent.`);
+    const { createExecution, execCode } = await import('@/lib/exec/engine');
+    const { execution, duplicate } = await createExecution({ agentId: id, instruction: c.args.slice(1).join(' '), requestedBy: c.actor.id, channel: 'command' });
+    return ok(`${duplicate ? 'Already running' : 'Started'} ${execCode(execution.id)} — follow it in the Agent Execution Center (/executions/${execution.id}).`);
+  } },
+  { path: ['exec', 'status'], summary: 'Recent executions and their status', usage: '/exec status', run: async () => {
+    const { listExecutions, execCode } = await import('@/lib/exec/engine');
+    const rows = await listExecutions(15);
+    return ok(`${rows.length} recent execution(s)`, { table: { columns: ['ID', 'Agent', 'Status', 'Instruction'], rows: rows.map((r) => [execCode(r.id), r.agentId, r.status, r.instruction.slice(0, 70)]) } });
+  } },
+  { path: ['kb', 'search'], summary: 'Search the PKM-PI Knowledge Base (with page citations)', usage: '/kb search <words>', run: async (c) => {
+    const { searchKnowledge } = await import('@/lib/knowledge/service');
+    const hits = await searchKnowledge(c.args.join(' '), { limit: 6 });
+    return ok(hits.length ? `${hits.length} passage(s)` : 'No matching passage.', { table: { columns: ['Source', 'Section', 'Text'], rows: hits.map((h) => [h.cite, h.section.slice(0, 50), h.text.replace(/\s+/g, ' ').slice(0, 160)]) } });
+  } },
   // ---------- providers ----------
   { path: ['provider', 'status'], summary: 'Free LLM provider status', usage: '/provider status', run: async () => {
     const list = await dbProviderStore.list(); const ready = await anyProviderReady();

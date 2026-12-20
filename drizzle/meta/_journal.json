@@ -15,6 +15,13 @@
       "when": 1797704803642,
       "tag": "0001_intelligence_evidence",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1797726126463,
+      "tag": "0002_v3_workforce",
+      "breakpoints": true
     }
   ]
 }

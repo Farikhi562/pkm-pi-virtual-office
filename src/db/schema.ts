@@ -259,6 +259,9 @@ export const socialContents = pgTable('social_contents', {
   status: text().notNull().default('idea'),      // idea draft review approved published
   scheduledAt: date({ mode: 'string' }),
   publishedUrl: text(),
+  mediaArtifactId: integer(),                    // 3.0: image attached for official-API publishing
+  externalMediaId: text(),                       // id returned by the Instagram API after publishing
+  publishedAt: timestamp({ withTimezone: true }),
   approvedBy: text(),
   createdBy: text(),
   createdAt: now(),
@@ -424,3 +427,152 @@ export const evidenceEvents = pgTable('evidence_events', {
   note: text().notNull().default(''),
   createdAt: now(),
 });
+
+// ---------------- 3.0 · Autonomous execution ----------------
+export const executions = pgTable('executions', {
+  id: serial().primaryKey(),
+  agentId: text().notNull().references(() => agents.id),
+  requestedBy: text().references(() => members.id),
+  parentId: integer(),                              // set when delegated by another execution
+  channel: text().notNull().default('app'),         // app | telegram | whatsapp | instagram | command
+  channelRef: text(),                               // e.g. telegram chat id to reply to
+  instruction: text().notNull(),
+  status: text().notNull().default('QUEUED'),       // QUEUED PLANNING EXECUTING WAITING_APPROVAL WAITING_INPUT BLOCKED VERIFYING COMPLETED FAILED CANCELLED
+  plan: jsonb().$type<{ goal: string; source: 'ai' | 'playbook'; steps: { id: string; tool: string; input: any; why: string }[] } | null>(),
+  cursor: integer().notNull().default(0),
+  memory: jsonb().$type<Record<string, any>>().notNull().default({}),
+  waitingFor: text(),
+  error: text(),
+  finalReport: text(),
+  verification: jsonb(),
+  attempts: integer().notNull().default(0),
+  lockedUntil: timestamp({ withTimezone: true }),
+  createdAt: now(),
+  startedAt: timestamp({ withTimezone: true }),
+  finishedAt: timestamp({ withTimezone: true }),
+  updatedAt: now(),
+}, (t) => [index('executions_status_idx').on(t.status), index('executions_parent_idx').on(t.parentId)]);
+
+export const executionSteps = pgTable('execution_steps', {
+  id: serial().primaryKey(),
+  executionId: integer().notNull().references(() => executions.id),
+  idx: integer().notNull(),
+  stepKey: text().notNull(),                         // s1, s2 … from the plan
+  tool: text().notNull(),
+  input: jsonb().notNull(),
+  status: text().notNull().default('pending'),       // pending running done failed skipped waiting_approval waiting_child
+  output: jsonb(),
+  summary: text(),
+  error: text(),
+  idempotencyKey: text().notNull().unique(),
+  approvalId: integer(),
+  childExecutionId: integer(),
+  startedAt: timestamp({ withTimezone: true }),
+  finishedAt: timestamp({ withTimezone: true }),
+}, (t) => [index('execution_steps_exec_idx').on(t.executionId)]);
+
+/** Files in the shared workspace: uploaded workbooks/documents and agent deliverables (each modification is a new version). */
+export const artifacts = pgTable('artifacts', {
+  id: serial().primaryKey(),
+  title: text().notNull(),
+  kind: text().notNull(),                            // xlsx csv docx pdf md txt pptx image zip
+  source: text().notNull(),                          // upload | generated | telegram | onedrive
+  fileName: text().notNull(),
+  storedName: text().notNull(),
+  mimeType: text().notNull(),
+  size: integer().notNull(),
+  version: integer().notNull().default(1),
+  parentId: integer(),                               // previous version
+  executionId: integer(),
+  agentId: text(),
+  createdBy: text(),
+  verified: boolean().notNull().default(false),
+  verification: jsonb(),
+  meta: jsonb().$type<Record<string, any>>().notNull().default({}),
+  createdAt: now(),
+}, (t) => [index('artifacts_exec_idx').on(t.executionId)]);
+
+// ---------------- 3.0 · Knowledge base ----------------
+export const knowledgeDocs = pgTable('knowledge_docs', {
+  id: serial().primaryKey(),
+  title: text().notNull(),
+  collection: text().notNull().default('guideline'), // guideline | internal | working
+  versionLabel: text().notNull().default(''),
+  artifactId: integer().notNull(),
+  status: text().notNull().default('uploaded'),      // uploaded processing ready needs_review failed
+  active: boolean().notNull().default(false),
+  pageCount: integer().notNull().default(0),
+  headings: jsonb().$type<{ title: string; page: number; printed: string | null }[]>().notNull().default([]),
+  rules: jsonb().$type<{ id: string; text: string; page: number; printed: string | null; section: string; kind: string }[]>().notNull().default([]),
+  issues: jsonb().$type<{ page: number | null; issue: string }[]>().notNull().default([]),
+  diff: jsonb(),
+  uploadedBy: text(),
+  createdAt: now(),
+  processedAt: timestamp({ withTimezone: true }),
+});
+
+export const knowledgeChunks = pgTable('knowledge_chunks', {
+  id: serial().primaryKey(),
+  docId: integer().notNull().references(() => knowledgeDocs.id),
+  page: integer().notNull(),                         // 1-based page in the file
+  printed: text(),                                   // page number printed on the page, if any
+  section: text().notNull().default(''),
+  kind: text().notNull().default('text'),            // text | table
+  text: text().notNull(),
+}, (t) => [index('knowledge_chunks_doc_idx').on(t.docId)]);
+
+// ---------------- 3.0 · Integrations & omnichannel ----------------
+export const integrations = pgTable('integrations', {
+  id: text().primaryKey(),                           // telegram | instagram | whatsapp | msgraph
+  configEnc: text(),                                 // AES-GCM JSON with secrets
+  publicConfig: jsonb().$type<Record<string, any>>().notNull().default({}),
+  status: text().notNull().default('not_connected'), // not_connected configuration_required connected permission_incomplete token_expired error
+  statusDetail: text().notNull().default(''),
+  lastCheckAt: timestamp({ withTimezone: true }),
+  updatedBy: text(),
+  updatedAt: now(),
+});
+
+export const channelLinks = pgTable('channel_links', {
+  id: serial().primaryKey(),
+  memberId: text().notNull().references(() => members.id),
+  channel: text().notNull(),                         // telegram | whatsapp
+  externalId: text(),                                // chat id / phone (E.164)
+  linkCodeHash: text(),
+  linkExpiresAt: timestamp({ withTimezone: true }),
+  verifiedAt: timestamp({ withTimezone: true }),
+  optedOut: boolean().notNull().default(false),
+  createdAt: now(),
+}, (t) => [index('channel_links_ext_idx').on(t.channel, t.externalId)]);
+
+export const conversations = pgTable('conversations', {
+  id: serial().primaryKey(),
+  channel: text().notNull(),                         // telegram | whatsapp | instagram | app
+  externalThreadId: text().notNull(),
+  contactName: text().notNull().default(''),
+  contactExternalId: text().notNull().default(''),
+  memberId: text(),                                  // set when the contact is a linked team member
+  assignedAgent: text(),
+  ownerMemberId: text(),
+  topic: text().notNull().default(''),
+  status: text().notNull().default('open'),          // open waiting_reply closed
+  lastInboundAt: timestamp({ withTimezone: true }),
+  lastMessageAt: timestamp({ withTimezone: true }),
+  createdAt: now(),
+}, (t) => [index('conversations_thread_idx').on(t.channel, t.externalThreadId)]);
+
+export const messages = pgTable('messages', {
+  id: serial().primaryKey(),
+  conversationId: integer().notNull().references(() => conversations.id),
+  direction: text().notNull(),                       // in | out
+  body: text().notNull().default(''),
+  attachments: jsonb().$type<{ artifactId?: number; name: string; kind: string }[]>().notNull().default([]),
+  status: text().notNull(),                          // received draft pending_approval sending sent delivered read failed
+  externalId: text(),
+  idempotencyKey: text().unique(),
+  approvalId: integer(),
+  executionId: integer(),
+  author: text(),                                    // member:x | agent:y | contact
+  error: text(),
+  createdAt: now(),
+}, (t) => [index('messages_conv_idx').on(t.conversationId)]);

@@ -16,7 +16,7 @@ export function LiveRefresh() {
     es.onmessage = (m) => {
       try {
         const e = JSON.parse(m.data);
-        if (['data', 'approval', 'job', 'agent'].includes(e.type)) {
+        if (['data', 'approval', 'job', 'agent', 'exec'].includes(e.type)) {
           if (t.current) clearTimeout(t.current);
           t.current = setTimeout(() => router.refresh(), 800);
         }

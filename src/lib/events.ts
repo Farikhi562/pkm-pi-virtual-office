@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 export type OfficeEvent =
   | { type: 'agent'; agentId: string; status: string; statusDetail: string; currentJobId: number | null; jobTitle?: string }
   | { type: 'job'; jobId: number; agentId: string; event: string; message: string; status?: string }
+  | { type: 'exec'; executionId: number; agentId: string; event: string; message: string }
   | { type: 'activity'; actorType: string; actorId: string | null; action: string; detail: string; at: string }
   | { type: 'provider'; providerId: string; event: string; message: string }
   | { type: 'approval'; approvalId: number; status: string }
