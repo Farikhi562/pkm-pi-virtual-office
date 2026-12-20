@@ -187,7 +187,7 @@ function nextReset(now: Date, usage: BudgetUsage) {
 }
 
 export async function settleProviderCall(id: string, result?: LLMResult) {
-  await mutateState((state, now) => {
+  await mutateState((state) => {
     const lease = state.leases.find((x) => x.id === id);
     if (!lease) return { state, result: undefined };
     const usage = { ...state.usage, day: { ...state.usage.day }, week: { ...state.usage.week }, month: { ...state.usage.month } };
