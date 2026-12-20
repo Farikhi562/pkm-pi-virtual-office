@@ -28,9 +28,9 @@ const STATUS_TONE: Record<string, string> = {
   blocked: 'red', BLOCKED: 'red', FAILED: 'red', rejected: 'red', declined: 'red', critical: 'red', failed: 'red',
   WAITING_APPROVAL: 'amber', WAITING_PROVIDER: 'amber', pending: 'amber', high: 'amber', QUEUED: 'amber', open: 'amber',
 };
-export function Badge({ children, tone }: { children: ReactNode; tone?: string }) {
+export function Badge({ children, tone, title }: { children: ReactNode; tone?: string; title?: string }) {
   const t = tone ?? STATUS_TONE[String(children)] ?? 'gray';
-  return <span className={clsx('inline-flex items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium', TONES[t] ?? TONES.gray)}>{String(children).replace(/_/g, ' ')}</span>;
+  return <span title={title} className={clsx('inline-flex items-center whitespace-nowrap rounded-full border px-2 py-0.5 text-[11px] font-medium', TONES[t] ?? TONES.gray)}>{String(children).replace(/_/g, ' ')}</span>;
 }
 
 export function Card({ title, children, className, actions }: { title?: ReactNode; children: ReactNode; className?: string; actions?: ReactNode }) {
@@ -47,8 +47,14 @@ export function Card({ title, children, className, actions }: { title?: ReactNod
   );
 }
 
-export function Empty({ children }: { children: ReactNode }) {
-  return <div className="rounded-xl border border-dashed border-white/10 p-6 text-center text-sm text-white/40">{children}</div>;
+export function Empty({ children, title, action }: { children: ReactNode; title?: ReactNode; action?: ReactNode }) {
+  return (
+    <div className="rounded-xl border border-dashed border-white/10 p-5 text-center text-sm text-white/45">
+      {title && <div className="mb-1 font-medium text-white/75">{title}</div>}
+      <div className="mx-auto max-w-prose leading-relaxed">{children}</div>
+      {action && <div className="mt-3 flex flex-wrap justify-center gap-2">{action}</div>}
+    </div>
+  );
 }
 
 export function Stat({ label, value, hint }: { label: string; value: ReactNode; hint?: ReactNode }) {

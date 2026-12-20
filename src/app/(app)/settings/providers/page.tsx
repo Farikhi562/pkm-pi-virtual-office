@@ -9,6 +9,7 @@ import { PROVIDERS } from '@/lib/llm/manager';
 import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Field, PageHeader } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
+import { PageIntro } from '@/components/guide/PageIntro';
 import { healthCheckAction, imageGenSettingsAction, saveProviderAction, webSearchSettingsAction } from '../../actions';
 import { webStatus } from '@/lib/web/search';
 import { imageGenStatus } from '@/lib/media/imagegen';
@@ -34,7 +35,8 @@ export default async function ProvidersPage({ searchParams }: { searchParams: Pr
   return (
     <div className="p-4 md:p-6">
       <LiveRefresh />
-      <PageHeader title="AI provider settings" subtitle="Free-only mode is locked on: unknown or paid models are rejected and the app never switches to paid providers." actions={<Badge tone={ready.ready ? 'green' : 'amber'}>{ready.ready ? `current: ${ready.reason}` : 'no provider available'}</Badge>} />
+      <PageHeader title="Pengaturan AI" subtitle="Penyedia AI gratis yang dipakai para agen. Mode gratis terkunci: model tak dikenal atau berbayar ditolak dan aplikasi tidak pernah beralih ke penyedia berbayar." actions={<Badge tone={ready.ready ? 'green' : 'amber'}>{ready.ready ? `aktif: ${ready.reason}` : 'belum ada penyedia siap'}</Badge>} />
+      <PageIntro module="providers" />
       <Card title={<span className="flex items-center gap-2">Internet search for agents <Badge tone={web.enabled ? 'green' : 'gray'}>{web.enabled ? 'on' : 'off'}</Badge></span>} className="mb-4">
         <p className="text-sm text-white/70">Agents can search the internet with the <b>web.search</b> tool (and you with <code>/web search …</code>). It uses the official <b>Tavily</b> search API — free <i>keyless</i> access out of the box, or a free Tavily key (1,000 searches/month, no credit card) for higher limits. If Tavily is unavailable, only Wikipedia is searched and the result says so. Every internet answer lists its links as [WEB-n] so you can check them.</p>
         <p className="mt-2 text-xs text-white/50">Mode: {web.mode}{web.key ? ` · key ${web.key}` : ''}{web.lastOk ? ` · last success ${fmtDateTime(web.lastOk)}` : ''}{web.lastError ? ` · last problem: ${web.lastError}` : ''}</p>

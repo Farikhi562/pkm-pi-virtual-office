@@ -5,6 +5,7 @@ import { listMembers } from '@/lib/services/core';
 import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Empty, Field, PageHeader } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
+import { PageIntro } from '@/components/guide/PageIntro';
 import { addDeploymentAction, addIssueAction, updateIssueAction } from '../actions';
 import { fmtDate, todayISO } from '@/lib/util';
 
@@ -16,7 +17,8 @@ export default async function TechPage() {
   return (
     <div className="p-4 md:p-6">
       <LiveRefresh />
-      <PageHeader title="Technical workspace" subtitle="Backlog, issues, bugs, testing results and deployments." />
+      <PageHeader title="Teknis" subtitle="Backlog, issue, bug, hasil pengujian, dan riwayat rilis." />
+      <PageIntro module="tech" />
       <div className="grid gap-4 xl:grid-cols-[1fr_340px]">
         <Card title="Backlog & issues">
           {issues.length ? issues.map((i) => (
@@ -29,18 +31,18 @@ export default async function TechPage() {
                 <select className="input" name="priority" defaultValue={i.priority}><option>low</option><option>medium</option><option>high</option><option>critical</option></select>
                 <input className="input" name="testResult" placeholder="Test result" defaultValue={i.testResult} /><Submit>Update</Submit></ActionForm>}
             </details>
-          )) : <Empty>No technical items yet.</Empty>}
+          )) : <Empty title="Belum ada item teknis" action={w ? <a href="#issue-baru" className="btn text-xs">Catat issue pertama</a> : undefined}>{w ? 'Catat fitur, bug, atau pekerjaan teknis lewat formulir di samping.' : 'Belum ada issue teknis yang dicatat.'}</Empty>}
         </Card>
         <div className="space-y-4">
-          {w && <Card title="New issue"><ActionForm action={addIssueAction} className="space-y-2">
+          {w && <Card title="Issue baru" className="scroll-mt-24"><div id="issue-baru" className="scroll-mt-24" /><ActionForm action={addIssueAction} className="space-y-2">
             <Field label="Title"><input className="input" name="title" required /></Field>
             <div className="grid grid-cols-2 gap-2"><Field label="Type"><select className="input" name="type"><option>feature</option><option>bug</option><option>chore</option><option>doc</option><option>test</option></select></Field>
               <Field label="Priority"><select className="input" name="priority" defaultValue="medium"><option>low</option><option>medium</option><option>high</option><option>critical</option></select></Field></div>
             <Field label="Assignee"><select className="input" name="assignee"><option value="">—</option>{members.map((m) => <option key={m.id} value={m.id}>{m.fullName}</option>)}</select></Field>
             <Field label="Description"><textarea className="input" name="description" rows={3} /></Field>
             <Submit className="w-full">Create</Submit></ActionForm></Card>}
-          <Card title="Deployments">
-            {deps.length ? deps.map((d) => <div key={d.id} className="mb-1 text-sm"><span className="text-white/45">{fmtDate(d.date)}</span> {d.version} → {d.environment}<div className="text-xs text-white/45">{d.notes}</div></div>) : <Empty>No deployments recorded.</Empty>}
+          <Card title="Rilis">
+            {deps.length ? deps.map((d) => <div key={d.id} className="mb-1 text-sm"><span className="text-white/45">{fmtDate(d.date)}</span> {d.version} → {d.environment}<div className="text-xs text-white/45">{d.notes}</div></div>) : <Empty title="Belum ada rilis tercatat">Catat rilis lewat formulir di bawah setelah deploy.</Empty>}
             {w && <ActionForm action={addDeploymentAction} className="mt-3 grid grid-cols-2 gap-2"><input className="input" name="version" placeholder="Version" required /><input className="input" name="environment" placeholder="Environment" required /><input className="input" type="date" name="date" defaultValue={todayISO()} /><input className="input" name="notes" placeholder="Notes" /><Submit className="col-span-2">Record</Submit></ActionForm>}
           </Card>
         </div>

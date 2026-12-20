@@ -3,6 +3,7 @@ import { listMembers, listSections, proposalProgress } from '@/lib/services/core
 import { coverage } from '@/lib/evidence/service';
 import { Badge, Card, PageHeader, Progress } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
+import { PageIntro } from '@/components/guide/PageIntro';
 import { fmtDateTime } from '@/lib/util';
 
 export const dynamic = 'force-dynamic';
@@ -13,8 +14,13 @@ export default async function ProposalPage() {
   return (
     <div className="p-4 md:p-6">
       <LiveRefresh />
-      <PageHeader title="Proposal tracker" subtitle="Structure follows the PKM-PI proposal template. Content is written by the team — nothing is pre-filled." />
-      <Card className="mb-4"><div className="mb-2 flex justify-between text-sm"><span>Weighted progress</span><span>{prog.percent}%</span></div><Progress value={prog.percent} /></Card>
+      <PageHeader title="Proposal" subtitle="Struktur mengikuti template proposal PKM-PI. Isi ditulis oleh tim — tidak ada yang diisi otomatis." />
+      <PageIntro module="proposal" />
+      <Card className="mb-4">
+        <div className="mb-2 flex justify-between text-sm"><span>Progres tertimbang</span><span>{prog.percent}%</span></div>
+        <Progress value={prog.percent} />
+        <p className="mt-2 text-xs text-white/45">Klik judul bagian untuk menulis atau mengubah isinya. Status bukti di kolom “Bukti” dihitung dari menu <Link href="/evidence" className="text-sky-300 hover:underline">Bukti Pendukung</Link>.</p>
+      </Card>
       <div className="space-y-4">
         {chapters.map((ch) => {
           const list = sections.filter((s) => s.chapter === ch);

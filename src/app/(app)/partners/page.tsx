@@ -4,6 +4,7 @@ import { listPartners, partnerInteractions, PARTNER_STATUSES } from '@/lib/servi
 import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Empty, Field, PageHeader } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
+import { PageIntro } from '@/components/guide/PageIntro';
 import { addInteractionAction, addPartnerAction, updatePartnerAction } from '../actions';
 import { fmtDate, todayISO } from '@/lib/util';
 
@@ -16,10 +17,11 @@ export default async function PartnersPage() {
   return (
     <div className="p-4 md:p-6">
       <LiveRefresh />
-      <PageHeader title="Partners (mitra)" subtitle="Identity, contacts, interaction history and follow-ups. Messages are sent by people, not by the app." />
+      <PageHeader title="Mitra" subtitle="Identitas mitra, kontak, riwayat interaksi, dan jadwal tindak lanjut. Pesan dikirim oleh manusia, bukan oleh aplikasi." />
+      <PageIntro module="partners" />
       <div className="grid gap-4 xl:grid-cols-[1fr_340px]">
         <div className="space-y-3">
-          {partners.length === 0 && <Empty>No partners recorded yet.</Empty>}
+          {partners.length === 0 && <Empty title="Belum ada mitra tercatat" action={w ? <a href="#mitra-baru" className="btn text-xs">Tambah mitra pertama</a> : undefined}>{w ? 'Isi formulir “Tambah mitra” di samping untuk mencatat mitra pertama.' : 'Belum ada mitra yang dicatat. Minta Chantika atau ketua tim menambahkannya.'}</Empty>}
           {partners.map((p) => (
             <Card key={p.id} title={<span>{p.name} <span className="text-white/45">· {p.ownerName || 'owner unknown'}</span></span>} actions={<Badge>{p.status}</Badge>}>
               <div className="grid gap-3 text-sm md:grid-cols-2">
@@ -50,7 +52,8 @@ export default async function PartnersPage() {
             </Card>
           ))}
         </div>
-        {w ? <Card title="Add partner">
+        {w ? <Card title="Tambah mitra" className="scroll-mt-24">
+          <div id="mitra-baru" className="scroll-mt-24" />
           <ActionForm action={addPartnerAction} className="space-y-2">
             <Field label="Business name"><input className="input" name="name" required /></Field>
             <Field label="Owner"><input className="input" name="ownerName" /></Field>

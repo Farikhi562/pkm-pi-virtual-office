@@ -41,7 +41,7 @@ export async function login(_: ActionState, fd: FormData): Promise<ActionState> 
   attempts.delete(email);
   await createSession(m.id);
   await logActivity('member', m.id, 'auth.login', '');
-  redirect('/office');
+  redirect('/dashboard');
 }
 
 export async function logout() {
@@ -63,5 +63,5 @@ export async function activate(_: ActionState, fd: FormData): Promise<ActionStat
   await db.update(schema.members).set({ email, passwordHash: await hashPassword(password), active: true, inviteTokenHash: null, inviteExpiresAt: null }).where(eq(schema.members.id, m.id));
   await logActivity('member', m.id, 'auth.activate', `${m.fullName} activated their account`);
   await createSession(m.id);
-  redirect('/office');
+  redirect('/dashboard');
 }

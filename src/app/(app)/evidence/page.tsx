@@ -9,6 +9,7 @@ import { uploadsEnabled } from '@/lib/uploads';
 import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Empty, Field, PageHeader } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
+import { PageIntro } from '@/components/guide/PageIntro';
 import { createEvidenceAction, researchAction } from '../actions2';
 import { fmtDate, fmtDateTime, todayISO } from '@/lib/util';
 
@@ -26,10 +27,11 @@ export default async function EvidencePage({ searchParams }: { searchParams: Pro
   return (
     <div className="p-4 md:p-6">
       <LiveRefresh />
-      <PageHeader title="PKM-PI Evidence Vault" subtitle="Real partner evidence behind every proposal section. Only evidence verified by a team member counts as support — AI output stays unverified until reviewed." />
+      <PageHeader title="Bukti Pendukung (Evidence Vault)" subtitle="Bukti nyata dari mitra untuk setiap bagian proposal. Hanya bukti yang sudah diverifikasi anggota tim yang dihitung sebagai dukungan — hasil AI tetap belum terverifikasi sampai diperiksa." />
+      <PageIntro module="evidence" />
       <div className="grid gap-4 xl:grid-cols-[1fr_360px]">
         <div className="space-y-4">
-          <Card title={`Proposal traceability — ${supported}/${cov.length} sections supported by verified evidence`}>
+          <Card title={`Keterlacakan proposal — ${supported}/${cov.length} bagian didukung bukti terverifikasi`}>
             <div className="overflow-x-auto"><table className="tbl"><thead><tr><th>Section</th><th>Owner</th><th>Evidence</th><th>Linked</th><th>Expected (not yet verified)</th></tr></thead>
               <tbody>{cov.map((c) => <tr key={c.sectionId}><td><span className="font-mono text-xs text-white/45">{c.code}</span> {c.title}</td><td>{name(c.ownerMemberId)}</td>
                 <td><Badge tone={c.state === 'supported' ? 'green' : c.state === 'pending' ? 'amber' : 'gray'}>{c.state === 'supported' ? `verified ${c.verified}` : c.state === 'pending' ? `${c.unverified} unverified` : 'missing'}</Badge></td>
@@ -44,9 +46,9 @@ export default async function EvidencePage({ searchParams }: { searchParams: Pro
               <button className="btn-ghost">Filter</button>
             </form>
             {items.length ? <div className="overflow-x-auto"><table className="tbl"><thead><tr><th>ID</th><th>Title</th><th>Category</th><th>Collected</th><th>Responsible</th><th>Status</th><th>AI</th></tr></thead>
-              <tbody>{items.map((e) => <tr key={e.id}><td className="font-mono text-xs"><Link className="text-sky-300" href={`/evidence/${e.id}`}>{evCode(e.id)}</Link></td><td><Link href={`/evidence/${e.id}`} className="hover:underline">{e.title}</Link><div className="text-xs text-white/40">{e.source}</div></td><td className="text-xs">{categoryLabel(e.category)}</td><td className="text-xs">{fmtDate(e.collectedAt)}</td><td className="text-xs">{name(e.responsibleMemberId)}</td><td><Badge tone={ST[e.status]}>{e.status}</Badge></td><td className="text-xs text-white/50">{e.extractionStatus === 'done' ? `${e.extraction?.facts.length ?? 0} facts` : e.extractionStatus}</td></tr>)}</tbody></table></div> : <Empty>No evidence yet. Add the first item — for example the partner interview notes.</Empty>}
+              <tbody>{items.map((e) => <tr key={e.id}><td className="font-mono text-xs"><Link className="text-sky-300" href={`/evidence/${e.id}`}>{evCode(e.id)}</Link></td><td><Link href={`/evidence/${e.id}`} className="hover:underline">{e.title}</Link><div className="text-xs text-white/40">{e.source}</div></td><td className="text-xs">{categoryLabel(e.category)}</td><td className="text-xs">{fmtDate(e.collectedAt)}</td><td className="text-xs">{name(e.responsibleMemberId)}</td><td><Badge tone={ST[e.status]}>{e.status}</Badge></td><td className="text-xs text-white/50">{e.extractionStatus === 'done' ? `${e.extraction?.facts.length ?? 0} facts` : e.extractionStatus}</td></tr>)}</tbody></table></div> : <Empty title="Belum ada bukti" action={<a href="#tambah-bukti" className="btn text-xs">Tambah bukti pertama</a>}>Unggah atau catat bukti pertama — misalnya catatan wawancara mitra — di panel “Tambah bukti”.</Empty>}
           </Card>
-          <Card title="AI Research Assistant (works only with your selected sources — no internet access)">
+          <Card title="AI Research Assistant (hanya memakai sumber yang kamu pilih — tanpa akses internet)">
             {refs.length ? <ActionForm action={researchAction} className="space-y-2">
               <div className="max-h-40 overflow-y-auto rounded-lg bg-black/20 p-2 text-xs">{refs.filter((e) => e.status !== 'archived').map((e) => <label key={e.id} className="mr-3 inline-flex items-center gap-1"><input type="checkbox" name="evidenceIds" value={e.id} defaultChecked={e.category === 'research_references'} />{evCode(e.id)} {e.title.slice(0, 40)}</label>)}</div>
               <textarea className="input" name="question" rows={2} placeholder="e.g. Compare what the references say about digital bookkeeping for small food businesses, and which proposal section they support." required />
@@ -55,7 +57,8 @@ export default async function EvidencePage({ searchParams }: { searchParams: Pro
             {research.map((j) => <details key={j.id} className="mt-3 rounded-lg bg-white/[0.03] p-2 text-sm"><summary className="cursor-pointer"><span className="font-mono text-xs text-white/45">JOB-{String(j.id).padStart(3, '0')}</span> {j.prompt} <Badge>{j.status}</Badge></summary>{j.result ? <div className="prose-report mt-2 text-[13px]">{j.result}</div> : <p className="mt-2 text-xs text-amber-300">{j.error ?? 'Waiting…'}</p>}</details>)}
           </Card>
         </div>
-        <Card title="Add evidence">
+        <Card title="Tambah bukti" className="scroll-mt-24">
+          <div id="tambah-bukti" className="scroll-mt-24" />
           <ActionForm action={createEvidenceAction} className="space-y-2" resetOnSuccess={false}>
             <Field label="Title"><input className="input" name="title" required placeholder="Wawancara pemilik usaha — 12 Jan" /></Field>
             <Field label="Category"><select className="input" name="category">{EVIDENCE_CATEGORIES.map((c) => <option key={c.id} value={c.id}>{c.label}</option>)}</select></Field>

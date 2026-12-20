@@ -7,13 +7,14 @@ import { eq } from 'drizzle-orm';
 import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Empty, Field, PageHeader } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
+import { PageIntro } from '@/components/guide/PageIntro';
 import { DependencyGraph } from '@/components/intel/DependencyGraph';
 import { askAiNextAction, briefingAction, decideRecAction, refreshNextAction, saveMilestoneAction, setDependenciesAction } from '../actions2';
 import { fmtDate, fmtDateTime, taskCode } from '@/lib/util';
 
 export const dynamic = 'force-dynamic';
 const TONE: Record<string, string> = { none: 'gray', low: 'blue', moderate: 'amber', high: 'red', critical: 'red' };
-const TABS = [['overview', 'Overview'], ['next', 'What should we do next?'], ['briefing', 'Daily briefing'], ['dependencies', 'Dependencies & milestones']] as const;
+const TABS = [['overview', 'Ringkasan risiko'], ['next', 'Apa langkah berikutnya?'], ['briefing', 'Briefing harian'], ['dependencies', 'Ketergantungan & milestone']] as const;
 
 export default async function IntelligencePage({ searchParams }: { searchParams: Promise<{ tab?: string; member?: string }> }) {
   const me = await requireMember();
@@ -27,7 +28,8 @@ export default async function IntelligencePage({ searchParams }: { searchParams:
   return (
     <div className="p-4 md:p-6">
       <LiveRefresh />
-      <PageHeader title="Project Intelligence Center" subtitle="Risk levels, dependencies and deadlines are calculated by fixed rules from your records. AI only explains and suggests — and must cite real records." />
+      <PageHeader title="Analisis Proyek" subtitle="Tingkat risiko, ketergantungan, dan tenggat dihitung dengan aturan tetap dari data proyek. AI hanya menjelaskan dan menyarankan — dengan wajib merujuk data nyata." />
+      <PageIntro module="intelligence" />
       <div className="mb-4 flex flex-wrap gap-1">
         {TABS.map(([id, label]) => <Link key={id} href={`/intelligence?tab=${id}${leader && sp.member ? `&member=${sp.member}` : ''}`} className={`rounded-lg px-3 py-1.5 text-sm ${tab === id ? 'bg-brand-500/25 text-white' : 'text-white/60 hover:bg-white/5'}`}>{label}</Link>)}
       </div>
@@ -44,11 +46,11 @@ export default async function IntelligencePage({ searchParams }: { searchParams:
           <Card title="Tasks at risk" className="xl:col-span-2">
             {snap.top.length ? <table className="tbl"><thead><tr><th>Task</th><th>Owner</th><th>Due</th><th>Risk</th><th>Why (rules)</th></tr></thead>
               <tbody>{snap.top.map((r) => <tr key={r.taskId}><td><span className="font-mono text-xs text-white/45">{taskCode(r.taskId)}</span> {t(r.taskId).title}</td><td>{name(t(r.taskId).ownerMemberId)}</td><td>{fmtDate(t(r.taskId).dueDate)}</td><td><Badge tone={TONE[r.level]}>{r.level}</Badge></td><td className="text-xs text-white/65">{r.reasons.join('; ')}</td></tr>)}</tbody></table>
-              : <Empty>No high or critical risks right now.</Empty>}
+              : <Empty title="Tidak ada risiko tinggi atau kritis saat ini">Semua tugas berjalan sesuai tenggat. Periksa kembali setelah ada perubahan tugas atau tenggat.</Empty>}
             {snap.conflicts.length > 0 && <div className="mt-3 text-xs text-amber-300">{snap.conflicts.map((c) => <div key={c}>⚠ {c}</div>)}</div>}
           </Card>
           <Card title="Milestones">
-            {snap.milestones.length ? snap.milestones.map((m) => <div key={m.id} className="mb-2 rounded-lg bg-white/5 p-2 text-sm"><div className="flex items-center gap-2"><span className="flex-1">{m.title}</span><Badge tone={TONE[m.risk.level]}>{m.risk.level === 'none' ? m.status : m.risk.level}</Badge></div><div className="text-xs text-white/50">due {fmtDate(m.dueDate)} · {m.risk.open} open / {m.risk.done} done</div>{m.risk.reasons.length > 0 && <div className="text-xs text-amber-300/80">{m.risk.reasons.join('; ')}</div>}</div>) : <Empty>No milestones yet (Dependencies & milestones tab).</Empty>}
+            {snap.milestones.length ? snap.milestones.map((m) => <div key={m.id} className="mb-2 rounded-lg bg-white/5 p-2 text-sm"><div className="flex items-center gap-2"><span className="flex-1">{m.title}</span><Badge tone={TONE[m.risk.level]}>{m.risk.level === 'none' ? m.status : m.risk.level}</Badge></div><div className="text-xs text-white/50">due {fmtDate(m.dueDate)} · {m.risk.open} open / {m.risk.done} done</div>{m.risk.reasons.length > 0 && <div className="text-xs text-amber-300/80">{m.risk.reasons.join('; ')}</div>}</div>) : <Empty title="Belum ada milestone" action={<Link href="/intelligence?tab=dependencies" className="btn-ghost text-xs">Buka tab Ketergantungan & milestone</Link>}>Tambahkan milestone agar tenggat utama proyek bisa dipantau.</Empty>}
           </Card>
           <Card title="All open tasks by risk" className="xl:col-span-3">
             <div className="overflow-x-auto"><table className="tbl"><thead><tr><th>Task</th><th>Status</th><th>Owner</th><th>Due</th><th>Depends on</th><th>Risk</th><th>Reasons</th></tr></thead>
@@ -119,14 +121,14 @@ async function NextActions({ member, me, name }: { member: string; me: { id: str
               <ActionForm action={decideRecAction}><input type="hidden" name="id" value={r.id} /><input type="hidden" name="action" value="reject" /><button className="btn-ghost text-xs text-rose-300">Reject</button></ActionForm>
             </div>
           </div>
-        )) : <Empty>No open recommendations. Press “Refresh from records”.</Empty>}
+        )) : <Empty title="Belum ada rekomendasi terbuka" action={<Link href={`/intelligence?tab=next&member=${member}`} className="btn-ghost text-xs">Muat ulang halaman</Link>}>Tekan “Perbarui dari data” di panel kanan untuk menyusun rekomendasi dari data proyek terbaru.</Empty>}
         {done.length > 0 && <details className="mt-3"><summary className="cursor-pointer text-xs text-white/50">History ({done.length})</summary>{done.map((r) => <div key={r.id} className="text-xs text-white/50">#{r.id} {r.status}{r.taskId ? ` → ${taskCode(r.taskId)}` : ''}: {r.title}</div>)}</details>}
       </Card>
       <div className="space-y-4">
-        <Card title="Update">
+        <Card title="Perbarui rekomendasi">
           {(member === me.id || me.role === 'ADMIN') && <>
-            <ActionForm action={refreshNextAction}><input type="hidden" name="memberId" value={member} /><button className="btn w-full">Refresh from records</button></ActionForm>
-            <ActionForm action={askAiNextAction} className="mt-2"><input type="hidden" name="memberId" value={member} /><button className="btn-ghost w-full">Ask Nara (AI) for suggestions</button></ActionForm>
+            <ActionForm action={refreshNextAction}><input type="hidden" name="memberId" value={member} /><button className="btn w-full">Perbarui dari data proyek</button></ActionForm>
+            <ActionForm action={askAiNextAction} className="mt-2"><input type="hidden" name="memberId" value={member} /><button className="btn-ghost w-full">Minta saran Nara (AI)</button></ActionForm>
           </>}
           <p className="mt-2 text-xs text-white/45">Rule-based items come from overdue/blocked tasks, missing evidence, unverified evidence, follow-ups, finance rules and bugs. AI suggestions without valid record references are discarded.</p>
           {lastJob && <div className="mt-2 text-xs text-white/55">Last AI run: JOB-{String(lastJob.id).padStart(3, '0')} · {lastJob.status}{lastJob.error ? ` — ${lastJob.error}` : ''}</div>}

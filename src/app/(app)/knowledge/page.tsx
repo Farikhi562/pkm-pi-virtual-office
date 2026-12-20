@@ -8,6 +8,7 @@ import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Empty, Field, PageHeader } from '@/components/ui';
 import { Dropzone } from '@/components/Dropzone';
 import { LiveRefresh } from '@/components/LiveRefresh';
+import { PageIntro } from '@/components/guide/PageIntro';
 import { registerUploadAction, uploadKnowledgeAction } from '../actions3';
 import { fmtDateTime } from '@/lib/util';
 
@@ -24,7 +25,8 @@ export default async function KnowledgePage({ searchParams }: { searchParams: Pr
   return (
     <div className="p-4 md:p-6">
       <LiveRefresh />
-      <PageHeader title="PKM-PI Knowledge Base" subtitle="The official guideline and team documents every AI employee works from. Answers cite document, page and section; nothing that is not in a source is presented as a rule." />
+      <PageHeader title="Basis Pengetahuan PKM-PI" subtitle="Panduan resmi dan dokumen tim yang menjadi sumber jawaban para agen AI. Jawaban selalu menyebut dokumen, halaman, dan bagian; aturan yang tidak ada di sumber tidak ditampilkan sebagai aturan." />
+      <PageIntro module="knowledge" />
       <div className="grid gap-4 xl:grid-cols-[1fr_360px]">
         <div className="space-y-4">
           <Card title={active ? <>Active guideline: <Link className="text-sky-300" href={`/knowledge/${active.id}`}>{kbCode(active.id)} {active.title}</Link> {active.versionLabel && <Badge tone="blue">{active.versionLabel}</Badge>}</> : 'No active guideline yet'}>
@@ -37,10 +39,11 @@ export default async function KnowledgePage({ searchParams }: { searchParams: Pr
           </Card>
           <Card title="Documents">
             {docs.length ? <div className="overflow-x-auto"><table className="tbl"><thead><tr><th>ID</th><th>Title</th><th>Type</th><th>Version</th><th>Status</th><th>Pages</th><th>Uploaded</th></tr></thead>
-              <tbody>{docs.map((d) => <tr key={d.id}><td className="font-mono text-xs"><Link className="text-sky-300" href={`/knowledge/${d.id}`}>{kbCode(d.id)}</Link></td><td><Link href={`/knowledge/${d.id}`} className="hover:underline">{d.title}</Link> {d.active && <Badge tone="green">active</Badge>}</td><td className="text-xs">{COLLECTIONS[d.collection as keyof typeof COLLECTIONS] ?? d.collection}</td><td className="text-xs">{d.versionLabel || '—'}</td><td><Badge tone={ST[d.status]}>{d.status}</Badge>{(d.status === 'processing' || d.status === 'queued') && d.progress.total ? <div className="mt-0.5 text-[10px] text-white/45">OCR {d.progress.done}/{d.progress.total} pages</div> : null}</td><td className="text-xs">{d.pageCount}</td><td className="text-xs text-white/45">{d.uploadedBy} · {fmtDateTime(d.createdAt)}</td></tr>)}</tbody></table></div> : <Empty>No documents yet.</Empty>}
+              <tbody>{docs.map((d) => <tr key={d.id}><td className="font-mono text-xs"><Link className="text-sky-300" href={`/knowledge/${d.id}`}>{kbCode(d.id)}</Link></td><td><Link href={`/knowledge/${d.id}`} className="hover:underline">{d.title}</Link> {d.active && <Badge tone="green">active</Badge>}</td><td className="text-xs">{COLLECTIONS[d.collection as keyof typeof COLLECTIONS] ?? d.collection}</td><td className="text-xs">{d.versionLabel || '—'}</td><td><Badge tone={ST[d.status]}>{d.status}</Badge>{(d.status === 'processing' || d.status === 'queued') && d.progress.total ? <div className="mt-0.5 text-[10px] text-white/45">OCR {d.progress.done}/{d.progress.total} pages</div> : null}</td><td className="text-xs">{d.pageCount}</td><td className="text-xs text-white/45">{d.uploadedBy} · {fmtDateTime(d.createdAt)}</td></tr>)}</tbody></table></div> : <Empty title="Belum ada dokumen di Basis Pengetahuan" action={<a href="#unggah-pengetahuan" className="btn text-xs">Unggah dokumen pertama</a>}>Unggah panduan resmi PKM-PI (PDF) atau dokumen kerja tim di panel “Unggah dokumen” agar bisa dipakai AI sebagai sumber jawaban.</Empty>}
           </Card>
         </div>
-        <Card title="Upload">
+        <Card title="Unggah dokumen" className="scroll-mt-24">
+          <div id="unggah-pengetahuan" className="scroll-mt-24" />
           {largeUploadsEnabled() ? <>
             <LargeUpload purpose="knowledge" register={registerUploadAction} maxMb={Math.round(largeUploadBytes() / 1048576)} accept=".pdf,.docx,.doc,.xlsx,.xls,.csv,.txt,.md,.pptx,.png,.jpg,.jpeg,.webp,.zip" hint={`PDF (digital or scanned), DOCX/DOC, PPTX, XLSX/XLS/CSV, TXT, photos, ZIP · up to ${Math.round(largeUploadBytes() / 1048576)} MB each, sent directly to private storage`}
               extraFields={<>

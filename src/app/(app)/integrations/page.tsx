@@ -5,6 +5,7 @@ import { diagnostics, FIELDS, isUp, loadIntegration, oauthCallbackUrl, STATUS_LA
 import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Field, PageHeader } from '@/components/ui';
 import { configureIntegrationAction, integrationOpAction, linkChannelAction } from '../actions3';
+import { PageIntro } from '@/components/guide/PageIntro';
 import { fmtDateTime } from '@/lib/util';
 
 export const dynamic = 'force-dynamic';
@@ -26,7 +27,8 @@ export default async function IntegrationsPage({ searchParams }: { searchParams:
   const byId = Object.fromEntries(all.map((x) => [x.id, x]));
   return (
     <div className="p-4 md:p-6">
-      <PageHeader title="Integration Health Center" subtitle="Official APIs only. “Connected but unverified” = a live API check passed; “Connected and verified” needs real proof (a signed webhook delivery received or a safe test accepted by the provider). Secrets are encrypted on the server and never shown again." />
+      <PageHeader title="Koneksi Aplikasi" subtitle="Hanya API resmi. “Terhubung belum terverifikasi” berarti pengecekan API langsung berhasil; “Terhubung dan terverifikasi” membutuhkan bukti nyata (webhook bertanda tangan diterima atau uji aman yang diterima penyedia). Rahasia dienkripsi di server dan tidak ditampilkan lagi." />
+      <PageIntro module="integrations" />
       <div className="mb-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">{all.map((c) => <div key={c.id} className="rounded-xl border border-white/10 bg-white/[0.03] p-3"><div className="text-xs text-white/50">{INFO[c.id].title}</div><div className="mt-1"><Badge tone={TONE[c.status]}>{STATUS_LABEL[c.status] ?? c.status}</Badge></div><div className="mt-1 text-[11px] text-white/40">{diagnostics(c).adminAction}</div></div>)}</div>
       {Object.entries(sp).map(([k, v]) => <p key={k} className={`mb-3 text-sm ${v.startsWith('error') ? 'text-rose-300' : 'text-emerald-300'}`}>{k}: {v}</p>)}
       <Card title="My linked accounts" className="mb-4">

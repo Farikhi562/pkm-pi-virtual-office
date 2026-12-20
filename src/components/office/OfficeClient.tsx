@@ -1,7 +1,8 @@
 'use client';
 import dynamic from 'next/dynamic';
+import Link from 'next/link';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Maximize2, Info, TerminalSquare, Building2, UserRound, Monitor, Users, LayoutGrid } from 'lucide-react';
+import { Maximize2, Info, TerminalSquare, Building2, UserRound, Monitor, Users, LayoutGrid, HelpCircle } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { ROOMS } from '@/lib/office/layout';
 import { Terminal } from '@/components/Terminal';
@@ -25,10 +26,12 @@ export function OfficeClient({ initial }: { initial: SceneData }) {
   const [flat, setFlat] = useState(false);
   const [noGl, setNoGl] = useState(false);
   const [perf, setPerf] = useState<PerfReport | null>(null);
+  const [showHint, setShowHint] = useState(false);
+  const dismissHint = () => { setShowHint(false); try { localStorage.setItem('office-hint-seen-v1', '1'); } catch {} };
   const onPerf = useCallback((r: PerfReport) => setPerf(r), []);
   useEffect(() => {
     try { const c = document.createElement('canvas'); if (!(c.getContext('webgl2') || c.getContext('webgl'))) { setNoGl(true); setFlat(true); } } catch { setNoGl(true); setFlat(true); }
-    try { if (localStorage.getItem('office-2d') === '1') setFlat(true); } catch {}
+    try { if (localStorage.getItem('office-2d') === '1') setFlat(true); if (localStorage.getItem('office-hint-seen-v1') !== '1') setShowHint(true); } catch {}
   }, []);
   const toggleFlat = () => { const v = !flat; setFlat(v); try { localStorage.setItem('office-2d', v ? '1' : '0'); } catch {} };
   useEffect(() => {
@@ -118,7 +121,20 @@ export function OfficeClient({ initial }: { initial: SceneData }) {
             ))}
           </AnimatePresence>
         </div>
+        {showHint && (
+          <div className="absolute bottom-16 left-1/2 z-20 w-[min(92%,560px)] -translate-x-1/2 rounded-2xl border border-brand-400/30 bg-ink-900/95 p-3 shadow-2xl backdrop-blur">
+            <div className="text-sm font-semibold text-white">Selamat datang di Ruang Kantor</div>
+            <p className="mt-1 text-xs leading-relaxed text-white/65">
+              Klik karakter atau nama agen di bagian bawah untuk melihat statusnya dan memberi perintah. Seret untuk memutar tampilan, gulir untuk zoom. Bila perangkat terasa berat, klik ikon grid di kanan atas untuk beralih ke tampilan 2D.
+            </p>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <button type="button" onClick={dismissHint} className="btn px-3 py-1 text-xs">Mengerti</button>
+              <Link href="/guide#office" onClick={dismissHint} className="btn-ghost px-3 py-1 text-xs">Panduan lengkap</Link>
+            </div>
+          </div>
+        )}
         <div className="absolute right-3 top-3 flex flex-wrap justify-end gap-1">
+          <Link href="/guide#office" title="Panduan Ruang Kantor" aria-label="Panduan Ruang Kantor" className="rounded-lg border border-white/10 bg-ink-900/90 p-1.5 text-white/60 hover:text-white"><HelpCircle size={14} /></Link>
           <button onClick={toggleFlat} title={flat ? 'Back to 3D office' : '2D workspace (no 3D)'} className={`rounded-lg border border-white/10 px-2 py-1.5 text-[11px] ${flat ? 'bg-white/15 text-white' : 'bg-ink-900/90 text-white/60'}`} disabled={noGl}><LayoutGrid size={13} /></button>
           <div className="flex overflow-hidden rounded-lg border border-white/10 bg-ink-900/90">
             {([['overview', Building2, 'Full office'], ['agent', UserRound, 'Focus agent'], ['workstation', Monitor, 'Workstation'], ['meeting', Users, 'Meeting room']] as const).map(([v, Icon, label]) => (

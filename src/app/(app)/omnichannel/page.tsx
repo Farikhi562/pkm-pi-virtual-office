@@ -6,6 +6,7 @@ import { listMembers } from '@/lib/services/core';
 import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Empty, PageHeader } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
+import { PageIntro } from '@/components/guide/PageIntro';
 import { conversationOpAction, sendMessageAction } from '../actions3';
 import { fmtDateTime } from '@/lib/util';
 
@@ -26,14 +27,15 @@ export default async function Omnichannel({ searchParams }: { searchParams: Prom
   return (
     <div className="p-4 md:p-6">
       <LiveRefresh />
-      <PageHeader title="Omnichannel Center" subtitle="Telegram, WhatsApp and Instagram conversations in one place. Team members are identified by verified links; messages to external contacts are sent only after approval, through the official APIs." />
+      <PageHeader title="Pesan Masuk" subtitle="Percakapan Telegram, WhatsApp, dan Instagram dalam satu tempat. Anggota tim dikenali lewat tautan terverifikasi; pesan ke kontak luar hanya dikirim setelah persetujuan, melalui API resmi." />
+      <PageIntro module="omnichannel" />
       <div className="mb-3 flex flex-wrap gap-1 text-xs">{['', 'telegram', 'whatsapp', 'instagram'].map((ch) => <Link key={ch} href={q({ channel: ch || undefined, c: undefined })} className={`rounded px-2 py-1 ${(sp.channel ?? '') === ch ? 'bg-brand-500/40' : 'bg-white/5'}`}>{ch || 'All channels'}</Link>)}
         {['', 'open', 'waiting_reply', 'closed'].map((st) => <Link key={'s' + st} href={q({ status: st || undefined, c: undefined })} className={`rounded px-2 py-1 ${(sp.status ?? '') === st ? 'bg-white/20' : 'bg-white/5'}`}>{st || 'any status'}</Link>)}</div>
       <div className="grid gap-4 lg:grid-cols-[320px_1fr]">
-        <Card title={`Conversations (${convs.length})`}>
+        <Card title={`Percakapan (${convs.length})`}>
           {convs.length ? <ul className="max-h-[70vh] space-y-1 overflow-y-auto">{convs.map((c) => <li key={c.id}><Link href={q({ c: String(c.id) })} className={`block rounded-lg p-2 text-sm ${sel?.id === c.id ? 'bg-white/10' : 'hover:bg-white/5'}`}>
             <div className="flex items-center gap-2"><Badge tone={c.channel === 'telegram' ? 'blue' : c.channel === 'whatsapp' ? 'green' : 'violet'}>{c.channel}</Badge><span className="truncate">{c.memberId ? `👤 ${c.memberId}` : c.contactName || c.contactExternalId}</span></div>
-            <div className="mt-0.5 flex gap-2 text-[11px] text-white/40"><span>{c.topic || (c.memberId ? 'team member' : 'contact')}</span><span>{c.status}</span><span className="ml-auto">{fmtDateTime(c.lastMessageAt)}</span></div></Link></li>)}</ul> : <Empty>No conversations yet. Connect Telegram, WhatsApp or Instagram in Integrations.</Empty>}
+            <div className="mt-0.5 flex gap-2 text-[11px] text-white/40"><span>{c.topic || (c.memberId ? 'team member' : 'contact')}</span><span>{c.status}</span><span className="ml-auto">{fmtDateTime(c.lastMessageAt)}</span></div></Link></li>)}</ul> : <Empty title="Belum ada percakapan" action={<Link href="/integrations" className="btn text-xs">Buka Koneksi Aplikasi</Link>}>Hubungkan Telegram, WhatsApp, atau Instagram di menu Koneksi Aplikasi agar percakapan masuk ke sini.</Empty>}
         </Card>
         {sel ? <Card title={<span>{sel.memberId ? `Team member ${sel.memberId}` : sel.contactName || sel.contactExternalId} · {sel.channel} <span className="text-white/40">#{sel.id}</span></span>}>
           <ActionForm action={conversationOpAction} className="mb-3 flex flex-wrap items-end gap-2 text-xs" resetOnSuccess={false}>
@@ -53,14 +55,15 @@ export default async function Omnichannel({ searchParams }: { searchParams: Prom
           <ActionForm action={sendMessageAction} className="mt-3 space-y-2" resetOnSuccess>
             <input type="hidden" name="conversationId" value={sel.id} />{draft && <input type="hidden" name="draftId" value={draft.id} />}
             <textarea className="input" name="body" rows={3} defaultValue={draft?.body ?? ''} placeholder="Write a reply…" required />
-            <div className="flex flex-wrap gap-2"><Submit>{sel.memberId ? 'Send' : 'Request approval to send'}</Submit></div>
+            <div className="flex flex-wrap gap-2"><Submit>{sel.memberId ? 'Kirim' : 'Minta persetujuan untuk mengirim'}</Submit></div>
+            {!sel.memberId && <p className="text-[11px] leading-relaxed text-white/40">Pesan ke kontak luar tidak langsung terkirim. Permintaan masuk ke halaman Persetujuan terlebih dahulu.</p>}
           </ActionForm>
           <div className="mt-2 flex flex-wrap gap-2">
-            {!sel.memberId && <ActionForm action={conversationOpAction}><input type="hidden" name="conversationId" value={sel.id} /><input type="hidden" name="op" value="draft" /><button className="btn-ghost">Ask Raka for a draft</button></ActionForm>}
-            <ActionForm action={conversationOpAction}><input type="hidden" name="conversationId" value={sel.id} /><input type="hidden" name="op" value="task" /><button className="btn-ghost">Create follow-up task</button></ActionForm>
+            {!sel.memberId && <ActionForm action={conversationOpAction}><input type="hidden" name="conversationId" value={sel.id} /><input type="hidden" name="op" value="draft" /><button className="btn-ghost">Minta Raka membuat draf</button></ActionForm>}
+            <ActionForm action={conversationOpAction}><input type="hidden" name="conversationId" value={sel.id} /><input type="hidden" name="op" value="task" /><button className="btn-ghost">Buat tugas tindak lanjut</button></ActionForm>
           </div>
           {sel.channel === 'whatsapp' && !sel.memberId && <p className="mt-2 text-[11px] text-white/35">WhatsApp free-form replies are possible within 24 hours of the contact&apos;s last message; after that Meta requires an approved template (may be charged). Contacts who send STOP are not messaged again.</p>}
-        </Card> : <Card><Empty>Select a conversation.</Empty></Card>}
+        </Card> : <Card><Empty title="Pilih percakapan">Pilih salah satu percakapan di panel kiri untuk membaca pesan dan membalas.</Empty></Card>}
       </div>
     </div>
   );

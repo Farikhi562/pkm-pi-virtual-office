@@ -3,6 +3,7 @@ import { can } from '@/lib/rbac';
 import { listMembers } from '@/lib/services/core';
 import { ActionForm } from '@/components/ActionForm';
 import { Badge, Card, PageHeader } from '@/components/ui';
+import { PageIntro } from '@/components/guide/PageIntro';
 import { deactivateAction, inviteAction } from '../actions';
 import { fmtDateTime } from '@/lib/util';
 import { db, schema } from '@/db';
@@ -14,7 +15,8 @@ export default async function TeamPage() {
   const admin = can(me, 'team.manage');
   return (
     <div className="p-4 md:p-6">
-      <PageHeader title="Team" subtitle="Four human members. AI employees are listed separately and never act as a member." />
+      <PageHeader title="Tim" subtitle="Anggota manusia, peran, tanggung jawab, dan tautan undangan. Asisten AI tercantum terpisah dan tidak pernah bertindak sebagai anggota." />
+      <PageIntro module="team" />
       <div className="grid gap-4 lg:grid-cols-2">
         {members.map((m) => (
           <Card key={m.id} title={m.fullName} actions={<Badge tone={m.active ? 'green' : 'gray'}>{m.active ? 'active' : 'not activated'}</Badge>}>
