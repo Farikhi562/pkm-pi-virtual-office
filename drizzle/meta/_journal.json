@@ -33,6 +33,13 @@
     {
       "idx": 4,
       "version": "7",
+      "when": 1797730000000,
+      "tag": "0004_v42_media",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
       "when": 1797747075400,
       "tag": "0004_v42_capture",
       "breakpoints": true
@@ -42,6 +49,13 @@
       "version": "7",
       "when": 1797784774609,
       "tag": "0005_v5_media",
+      "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1797801795281,
+      "tag": "0006_v42_capture_source_ref",
       "breakpoints": true
     }
   ]

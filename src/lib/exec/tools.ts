@@ -6,8 +6,7 @@
 import { z } from 'zod';
 import { and, desc, eq, gte, inArray } from 'drizzle-orm';
 import { db, schema } from '@/db';
-import { generate } from '@/lib/llm/manager';
-import { dbProviderStore } from '@/lib/llm/store';
+import { managedGenerate } from '@/lib/llm/managed';
 import { taskCode, todayISO } from '@/lib/util';
 import { createTask, listSections } from '@/lib/services/core';
 import { coverage } from '@/lib/evidence/service';
@@ -202,6 +201,30 @@ const taskCreate: ToolDef<{ title: string; ownerMemberId?: string; division?: 'L
     return { output: { code: taskCode(t.id), id: t.id }, summary: `${existing[0] ? 'Already created' : 'Created'} ${taskCode(t.id)} "${t.title}"` };
   },
 };
+/** Read-only view of a team note capture, including original text and separately extracted facts/source. */
+function teamNoteView(c: typeof schema.captures.$inferSelect) {
+  const ex = (c.extracted ?? {}) as any;
+  const pu = ex.projectUpdate ?? null;
+  const first = Array.isArray(ex.records) ? ex.records[0] : null;
+  const firstType = first?.type;
+  const categoryLabel = pu?.categoryLabel ?? (firstType === 'partner_update' ? 'Perkembangan mitra' : firstType === 'expense' ? 'Pengeluaran' : firstType === 'task_status' ? 'Update tugas' : firstType === 'activity' ? 'Kegiatan proyek' : firstType === 'tech_issue' ? 'Isu teknis' : firstType === 'note' ? 'Catatan' : null);
+  const facts = pu?.facts ?? (typeof first?.summary === 'string' ? first.summary : typeof first?.text === 'string' ? first.text : c.text.slice(0, 400));
+  return {
+    ref: `CAP-${c.id}`,
+    by: c.memberId,
+    at: c.createdAt instanceof Date ? c.createdAt.toISOString().slice(0, 16) : String(c.createdAt ?? '').slice(0, 16),
+    source: c.source,
+    sourceRef: c.sourceRef ?? null,
+    text: c.text.slice(0, 400),
+    category: pu?.category ?? firstType ?? null,
+    categoryLabel,
+    facts,
+    extracted: pu,
+    status: c.status,
+    recorded: c.applied.map((a) => a.label),
+  };
+}
+
 const projectReport: ToolDef<Record<string, never>> = {
   name: 'project.report', agents: 'all',
   description: 'Deterministic project status: progress, milestones, deadline risks, blocked tasks, workload, proposal progress.',
@@ -216,6 +239,7 @@ const projectReport: ToolDef<Record<string, never>> = {
       db.select().from(schema.partnerInteractions), db.select().from(schema.meetings), db.select().from(schema.opsActivities),
       db.select().from(schema.techIssues), db.select().from(schema.techDeployments),
     ]);
+    const activeCaptures = captures.filter((c) => !['undone', 'chat', 'ignored', 'failed'].includes(c.status));
     const out = {
       today: s.today, counts: s.counts,
       progress: { done: s.tasks.filter((t) => t.status === 'done').length, total: s.tasks.length, scope: 'recorded application tasks; this is not a field-activity count' },
@@ -223,9 +247,10 @@ const projectReport: ToolDef<Record<string, never>> = {
       milestones: s.milestones.map((m) => ({ title: m.title, due: m.dueDate, risk: m.risk.level, open: m.risk.open, done: m.risk.done })),
       risks: s.top.slice(0, 10).map((r) => { const t = s.tasks.find((x) => x.id === r.taskId)!; return { code: taskCode(t.id), title: t.title, owner: t.ownerMemberId, level: r.level, reasons: r.reasons }; }),
       blocked: s.blocked.map((t: any) => ({ code: taskCode(t.id), title: t.title, blocker: t.blocker })),
+      recentTeamNotes: activeCaptures.slice().sort((a, b) => b.id - a.id).slice(0, 10).map(teamNoteView),
       recordedData: {
         evidenceCoverage: { supported: evidenceRows.filter((r) => r.state === 'supported').length, pending: evidenceRows.filter((r) => r.state === 'pending').length, missing: evidenceRows.filter((r) => r.state === 'missing').length, scope: 'evidence linked to proposal sections in this app' },
-        programActivityRecords: { teamNotesLast30Days: captures.filter((c) => !['undone', 'chat', 'ignored'].includes(c.status)).length, partnerInteractions: interactions.filter((x) => x.date >= since.toISOString().slice(0, 10) && !x.isDraft).length, meetingsRecorded: meetings.length, operationsActivityRecords: activities.length },
+        programActivityRecords: { teamNotesLast30Days: activeCaptures.length, partnerInteractions: interactions.filter((x) => x.date >= since.toISOString().slice(0, 10) && !x.isDraft).length, meetingsRecorded: meetings.length, operationsActivityRecords: activities.length },
         applicationDevelopmentRecords: { technicalIssues: technicalIssues.length, deployments: technicalDeployments.length },
         interpretation: 'These counts describe records available in this application. Missing or empty records mean information has not been recorded here; they do not prove that the team did not do the activity. Technical records describe application development, not PKM-PI field work with the partner.',
       },
@@ -410,11 +435,11 @@ const documentWrite: ToolDef<{ title: string; brief: string; use?: string[] }> =
       blocks.push(`### SOURCE ${k}\n${json.slice(0, Math.floor(14000 / Math.max(1, keys.length)))}`);
     }
     if (!blocks.length) throw new Error('document.write needs at least one earlier step as a source.');
-    const res = await generate({
+    const res = await managedGenerate({
       system: `You are ${ctx.agentId}, a professional employee of a PKM-PI student team. ${NO_INVENT} Mark every statement that comes from a source with its citation in square brackets exactly as given (e.g. [KB-1 p.11 (hal. 8)], [TASK-003] or [WEB-2]). When you use web sources, end with a "Sumber internet" list: [WEB-n] title — URL. Separate clearly: "Persyaratan resmi (panduan)", "Kondisi proyek kita", "Rekomendasi (AI)". Never say the proposal is approved or will pass. Distinguish records of application development from activities of the PKM-PI program with its partner. Empty evidence or team-note records mean information is not recorded in this application; never conclude that field activities did not happen from missing database records. Write the finished document content itself. Do not tell the reader to copy text into Word, create a Word file, or save the file manually; the application creates the physical document. ${lang()} Use Markdown headings (#, ##), bullet lists and tables (| a | b |) where helpful.`,
       prompt: `TASK FROM THE TEAM: ${ctx.instruction}\n\nDOCUMENT: ${i.title}\nWHAT TO WRITE: ${i.brief}\n\nSOURCES:\n${blocks.join('\n\n')}`,
       maxTokens: 2200,
-    }, { store: dbProviderStore });
+    }, { priority: ctx.memory?._autonomous ? (ctx.memory?._priority ?? 'project_analysis') : 'user_request' });
     const text = res.text.replace(/^```(?:markdown)?\s*|\s*```$/g, '');
     if (hasDocumentCreationInstructions(text)) throw new Error('document.write returned instructions to create a Word file manually instead of final document content. Retry the writing step.');
     const check = validCites(text, allowedCites);
@@ -521,8 +546,8 @@ const teamNotes: ToolDef<{ days?: number }> = {
   example: { days: 7 }, schema: z.object({ days: z.number().int().min(1).max(60).optional() }),
   run: async (i) => {
     const since = new Date(Date.now() - (i.days ?? 7) * 864e5);
-    const rows = (await db.select().from(schema.captures).where(gte(schema.captures.createdAt, since)).orderBy(desc(schema.captures.id)).limit(60)).filter((c) => !['undone', 'chat', 'ignored'].includes(c.status));
-    const out = rows.map((c) => ({ ref: `CAP-${c.id}`, by: c.memberId, at: c.createdAt.toISOString().slice(0, 16), text: c.text.slice(0, 400), status: c.status, recorded: c.applied.map((a) => a.label) }));
+    const rows = (await db.select().from(schema.captures).where(gte(schema.captures.createdAt, since)).orderBy(desc(schema.captures.id)).limit(60)).filter((c) => !['undone', 'chat', 'ignored', 'failed'].includes(c.status));
+    const out = rows.map(teamNoteView);
     return { output: { scope: 'team captures recorded in this application', interpretation: 'zero notes means no recent captures are recorded here; it does not prove there were no real-world activities', notes: out }, summary: `${out.length} team note(s) recorded in the last ${i.days ?? 7} days` };
   },
 };

@@ -2,10 +2,10 @@ import { and, asc, desc, eq, inArray, lte, gte } from 'drizzle-orm';
 import { db, schema } from '@/db';
 import { publish } from '@/lib/events';
 import { logActivity, notify } from '@/lib/audit';
-import { generate } from '@/lib/llm/manager';
-import { dbProviderStore } from '@/lib/llm/store';
+import { managedGenerate } from '@/lib/llm/managed';
 import { anyProviderReady } from '@/lib/llm/health';
-import { NoProviderAvailableError } from '@/lib/llm/types';
+import { NoProviderAvailableError, ResourceBudgetError } from '@/lib/llm/types';
+import { budgetCanStart } from '@/lib/llm/resourceBudget';
 import { buildContext } from './context';
 import { actionGuide, applyActions, extractActions } from './actions';
 import { jobCode } from '@/lib/util';
@@ -95,8 +95,8 @@ export async function runJob(jobId: number) {
       await jobEvent(job, 'context', 'Reading the records for this request');
       const plan = await planSpecial(job);
       await jobEvent(job, 'llm_request', 'Sending request to the free LLM provider');
-      const res = await generate({ system: plan.system, prompt: plan.prompt, maxTokens: plan.maxTokens }, {
-        store: dbProviderStore,
+      const res = await managedGenerate({ system: plan.system, prompt: plan.prompt, maxTokens: plan.maxTokens }, {
+        priority: job.kind === 'REPORT' ? 'project_analysis' : 'user_request',
         onFallback: (from, reason) => { void jobEvent(job, 'fallback', `${from} unavailable (${reason.slice(0, 120)}), trying next free provider`); },
       });
       await jobEvent(job, 'llm_response', `Answer received from ${res.provider} · ${res.model}`);
@@ -116,8 +116,7 @@ export async function runJob(jobId: number) {
     const system = `${agent.instructions}\n${lang}\n\n${actionGuide(agent.permissions)}`;
     const prompt = `PROJECT DATA (from the application database):\n${context}\n\nREQUEST (${job.kind}) from ${requester?.fullName ?? 'the system'}:\n${job.prompt}`;
     await jobEvent(job, 'llm_request', 'Sending request to the free LLM provider');
-    const res = await generate({ system, prompt, maxTokens: job.kind === 'REPORT' ? 1400 : 1000, light: job.kind === 'ASK' && job.prompt.length < 160 }, {
-      store: dbProviderStore,
+    const res = await managedGenerate({ system, prompt, maxTokens: job.kind === 'REPORT' ? 1400 : 1000, light: job.kind === 'ASK' && job.prompt.length < 160 }, {
       onFallback: (from, reason) => { void jobEvent(job, 'fallback', `${from} unavailable (${reason.slice(0, 120)}), trying next free provider`); },
     });
     await jobEvent(job, 'llm_response', `Answer received from ${res.provider} · ${res.model}`);
@@ -141,8 +140,8 @@ export async function runJob(jobId: number) {
       setTimeout(() => { void settleCompleted(agent.id, job.id); }, 7000);
     }
   } catch (e: any) {
-    if (e instanceof NoProviderAvailableError) {
-      await db.update(schema.agentJobs).set({ status: 'WAITING_PROVIDER', error: e.message }).where(eq(schema.agentJobs.id, job.id));
+    if (e instanceof NoProviderAvailableError || e instanceof ResourceBudgetError) {
+      await db.update(schema.agentJobs).set({ status: 'WAITING_PROVIDER', error: e.message, ...(e instanceof ResourceBudgetError ? { attempts: job.attempts } : {}) }).where(eq(schema.agentJobs.id, job.id));
       await jobEvent(job, 'waiting_provider', `No free provider answered — request saved for retry. ${e.message}`, 'WAITING_PROVIDER');
       await setAgentStatus(agent.id, 'IDLE', 'AI provider unavailable — request saved', null);
     } else {
@@ -220,6 +219,8 @@ export async function processQueue() {
     const waiting = await db.select().from(schema.agentJobs).where(eq(schema.agentJobs.status, 'WAITING_PROVIDER')).orderBy(asc(schema.agentJobs.id)).limit(10);
     if (waiting.length && (await anyProviderReady()).ready) {
       for (const j of waiting) if (j.attempts < 5) {
+        const priority = j.kind === 'REPORT' ? 'project_analysis' : 'user_request';
+        if (!(await budgetCanStart(priority)).allowed) continue;
         await db.update(schema.agentJobs).set({ status: 'QUEUED' }).where(eq(schema.agentJobs.id, j.id));
         await jobEvent(j, 'queued', `${jobCode(j.id)} re-queued: a free provider is available again`, 'QUEUED');
       }
@@ -268,6 +269,8 @@ export async function housekeeping() {
     const waiting = await db.select().from(schema.agentJobs).where(eq(schema.agentJobs.status, 'WAITING_PROVIDER')).orderBy(asc(schema.agentJobs.id)).limit(10);
     if (waiting.length && (await anyProviderReady()).ready) {
       for (const j of waiting) if (j.attempts < 5) {
+        const priority = j.kind === 'REPORT' ? 'project_analysis' : 'user_request';
+        if (!(await budgetCanStart(priority)).allowed) continue;
         await db.update(schema.agentJobs).set({ status: 'QUEUED' }).where(eq(schema.agentJobs.id, j.id));
         await jobEvent(j, 'queued', `${jobCode(j.id)} re-queued: a free provider is available again`, 'QUEUED');
       }

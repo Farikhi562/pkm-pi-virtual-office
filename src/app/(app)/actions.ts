@@ -16,6 +16,8 @@ import { enqueueJob, retryJob } from '@/lib/agents/orchestrator';
 import type { ProviderId } from '@/lib/llm/types';
 import { appUrl } from '@/lib/runtime';
 import { PROVIDER_IDS } from '@/lib/llm/types';
+import { saveResourceLimits, type ResourceLimits } from '@/lib/llm/resourceBudget';
+import { saveNotificationPreference, type NotificationFrequency } from '@/lib/autonomous/state';
 
 const s = (fd: FormData, k: string) => { const v = fd.get(k); return typeof v === 'string' && v.trim() !== '' ? v.trim() : undefined; };
 const n = (fd: FormData, k: string) => { const v = s(fd, k); return v === undefined ? undefined : Number(v.replace(/[^\d.-]/g, '')); };
@@ -231,6 +233,33 @@ export async function healthCheckAction(_: ActionState, fd: FormData) {
     const me = await requireMember(); assertCan(me, 'provider.manage');
     const r = await runHealthCheck(String(fd.get('id')) as ProviderId);
     revalidatePath('/settings/providers'); return `${r.ok ? '✓' : '✗'} ${r.message}${r.models.length ? `\nModels: ${r.models.slice(0, 40).join(', ')}${r.models.length > 40 ? '…' : ''}` : ''}`;
+  });
+}
+export async function saveResourceLimitsAction(_: ActionState, fd: FormData) {
+  return run(async () => {
+    const me = await requireMember(); assertCan(me, 'provider.manage');
+    const patch: Partial<ResourceLimits> = {};
+    const keys: (keyof ResourceLimits)[] = ['dailyCalls', 'weeklyCalls', 'monthlyCalls', 'dailyInputTokens', 'weeklyInputTokens', 'monthlyInputTokens', 'dailyOutputTokens', 'weeklyOutputTokens', 'monthlyOutputTokens', 'maxConcurrentCalls', 'maxRetries'];
+    for (const key of keys) {
+      const value = n(fd, key);
+      if (value !== undefined) patch[key] = value;
+    }
+    const duration = n(fd, 'maxDurationSeconds');
+    if (duration !== undefined) patch.maxDurationMs = duration * 1000;
+    await saveResourceLimits(patch);
+    await logActivity('member', me.id, 'ai.budget.configure', 'AI resource caps updated (free-provider policy unchanged)');
+    revalidatePath('/settings/providers'); revalidatePath('/agents');
+    return 'AI resource limits saved. The free-provider-only policy remains enabled.';
+  });
+}
+export async function saveAutonomousNotificationPreferenceAction(_: ActionState, fd: FormData) {
+  return run(async () => {
+    const me = await requireMember();
+    const raw = String(fd.get('frequency') ?? 'daily');
+    if (!['urgent', 'daily', 'weekly', 'off'].includes(raw)) throw new core.UserError('Unknown notification frequency.');
+    await saveNotificationPreference(me.id, { frequency: raw as NotificationFrequency, telegram: fd.get('telegram') === 'on' });
+    revalidatePath('/agents');
+    return 'Your autonomous notification preferences were saved.';
   });
 }
 export async function markNotificationsRead() {

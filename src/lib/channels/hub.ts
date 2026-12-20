@@ -9,12 +9,13 @@ import { randomToken, sha256 } from '@/lib/crypto';
 import { logActivity, notify } from '@/lib/audit';
 import { publish } from '@/lib/events';
 import { createApproval } from '@/lib/services/core';
-import { generate } from '@/lib/llm/manager';
-import { dbProviderStore } from '@/lib/llm/store';
+import { managedGenerate } from '@/lib/llm/managed';
 import { taskCode } from '@/lib/util';
 import { detectIntent } from './intent';
 import type { Actor } from '@/lib/rbac';
 import { can } from '@/lib/rbac';
+import type { CaptureOptions } from '@/lib/capture/service';
+import { CAPTURE_FAILURE_REPLY } from '@/lib/capture/projectUpdate';
 
 export type Channel = 'telegram' | 'whatsapp' | 'instagram' | 'app';
 export type Conversation = typeof schema.conversations.$inferSelect;
@@ -114,7 +115,7 @@ async function agentsReply(actor: Actor) {
 }
 
 /** Commands and requests from a linked team member (Telegram or WhatsApp). Returns the immediate reply. */
-export async function handleMemberText(member: typeof schema.members.$inferSelect, channel: 'telegram' | 'whatsapp', threadRef: string, text: string): Promise<string> {
+export async function handleMemberText(member: typeof schema.members.$inferSelect, channel: 'telegram' | 'whatsapp', threadRef: string, text: string, opts: CaptureOptions = {}): Promise<string> {
   const actor: Actor = { id: member.id, role: member.role, division: member.division };
   const t = text.trim();
   const cmd = /^\/(\w+)(?:@\w+)?\s*(.*)$/s.exec(t);
@@ -152,8 +153,13 @@ export async function handleMemberText(member: typeof schema.members.$inferSelec
       case 'catat': case 'note': {
         if (arg.trim().length < 3) return 'Format: /catat <info>, mis. /catat mitra udah ketemu Warung Cirebonan';
         const { captureMessage } = await import('@/lib/capture/service');
-        const r = await captureMessage(member, channel, arg.trim());
-        return r.reply || 'Tidak ada info yang bisa dicatat.';
+        try {
+          const r = await captureMessage(member, channel, arg.trim());
+          return r.reply || 'Tidak ada info yang bisa dicatat.';
+        } catch (e) {
+          console.error('[capture] failed:', e);
+          return CAPTURE_FAILURE_REPLY;
+        }
       }
       case 'salah': case 'undo': {
         const { undoCapture } = await import('@/lib/capture/service');
@@ -169,6 +175,8 @@ export async function handleMemberText(member: typeof schema.members.$inferSelec
   if (quick === 'approvals') return approvalsReply(actor);
   if (quick === 'agents') return agentsReply(actor);
   if (quick === 'help') return helpText(member);
+  const { isCasualChat, casualChatReply } = await import('@/lib/capture/projectUpdate');
+  if (isCasualChat(t)) return casualChatReply(t);
   const pending = await db.select().from(schema.executions).where(and(eq(schema.executions.requestedBy, member.id), eq(schema.executions.status, 'WAITING_INPUT'), eq(schema.executions.channel, channel))).orderBy(desc(schema.executions.id)).limit(1);
   if (pending[0] && /^(re:|jawab:)/i.test(t)) {
     await provideInput(pending[0].id, member.id, t.replace(/^(re:|jawab:)\s*/i, '')); return `Input diterima — ${execCode(pending[0].id)} dilanjutkan.`;
@@ -177,8 +185,10 @@ export async function handleMemberText(member: typeof schema.members.$inferSelec
   let prefix = ''; let instruction = t;
   const { looksLikeRequest, captureMessage } = await import('@/lib/capture/service');
   if (!looksLikeRequest(t)) {
-    const r = await captureMessage(member, channel, t);
-    if (!r.request) return r.reply;
+    let r;
+    try { r = await captureMessage(member, channel, t, opts); }
+    catch (e) { console.error('[capture] failed:', e); return CAPTURE_FAILURE_REPLY; }
+    if (!r.request) return r.reply || CAPTURE_FAILURE_REPLY;
     prefix = r.reply ? `${r.reply}\n\n` : ''; instruction = r.request;
   }
   const agentId = routeAgent(instruction, actor);
@@ -206,11 +216,11 @@ export async function draftReply(conversationId: number) {
   const [conv] = await db.select().from(schema.conversations).where(eq(schema.conversations.id, conversationId));
   const history = (await db.select().from(schema.messages).where(eq(schema.messages.conversationId, conversationId)).orderBy(desc(schema.messages.id)).limit(12)).reverse();
   const partners = await db.select({ name: schema.partners.name, status: schema.partners.status }).from(schema.partners).limit(30);
-  const res = await generate({
+  const res = await managedGenerate({
     system: `You are Raka, the Operations agent of a PKM-PI student team (Universitas Gunadarma). Draft a short, polite reply in Indonesian to the external contact. Do not promise dates, prices, decisions or commitments that are not in the history; when the team must decide, say the team will confirm. No invented facts.`,
     prompt: `CONTACT: ${conv.contactName || conv.contactExternalId} via ${conv.channel}, topic ${conv.topic}\nKNOWN PARTNERS: ${partners.map((p) => `${p.name} (${p.status})`).join(', ') || 'none'}\nHISTORY:\n${history.map((m) => `${m.direction === 'in' ? 'THEM' : 'US'}: ${m.body}`).join('\n')}\n\nWrite only the reply text.`,
     maxTokens: 400, light: true, honesty: false,
-  }, { store: dbProviderStore });
+  });
   return recordMessage({ conversationId, direction: 'out', body: res.text.trim(), status: 'draft', author: 'agent:operations' });
 }
 

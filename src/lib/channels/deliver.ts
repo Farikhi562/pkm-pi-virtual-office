@@ -31,10 +31,11 @@ export async function deliverExecutionUpdate(ex: Execution, message: string, ful
  * when the member linked it. WhatsApp is not used for proactive messages (Meta 24-hour window / possible cost).
  * Idempotent per key.
  */
-export async function tellMember(memberId: string, text: string, key: string, link?: string) {
+export async function tellMember(memberId: string, text: string, key: string, link?: string, options: { telegram?: boolean } = {}) {
   const { notify } = await import('@/lib/audit');
   const { linkOf } = await import('./hub');
   await notify(memberId, text.slice(0, 480), link);
+  if (options.telegram === false) return 'app';
   const l = await linkOf(memberId, 'telegram');
   if (!l?.externalId) return 'app';
   const conv = await upsertConversation('telegram', l.externalId, {}, memberId);

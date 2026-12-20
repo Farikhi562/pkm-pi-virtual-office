@@ -58,9 +58,12 @@ export async function handleTelegramUpdate(update: any) {
   const linked = await memberFor('telegram', chatId);
   const conv = await upsertConversation('telegram', chatId, { name, externalId: chatId }, linked?.member.id ?? null);
   const text: string = m.text ?? m.caption ?? '';
-  const inbound = await recordMessage({ conversationId: conv.id, direction: 'in', body: text || (m.document ? `[file] ${m.document.file_name}` : m.photo ? '[photo]' : '[message]'), status: 'received', externalId: `tg:${update.update_id}`, author: 'contact' });
-  if (!inbound) return;   // duplicate delivery of the same update
+  const messageRef = m.message_id ?? update.update_id;
+  const inboundKey = `tg:${chatId}:${messageRef}`;
+  const inbound = await recordMessage({ conversationId: conv.id, direction: 'in', body: text || (m.document ? `[file] ${m.document.file_name}` : m.photo ? '[photo]' : '[message]'), status: 'received', externalId: `tg:${update.update_id}`, idempotencyKey: inboundKey, author: 'contact' });
+  if (!inbound) return;   // duplicate delivery of the same Telegram message/update
   const key = (s: string) => `tg:${update.update_id}:${s}`;
+  const captureOpts = { sourceRef: `telegram:${chatId}:${messageRef}`, idempotencyKey: inboundKey };
 
   if (!linked) {
     const lm = /^\/(?:link|start)\s+([A-Za-z0-9]{6})\b/.exec(text.trim());
@@ -99,10 +102,10 @@ export async function handleTelegramUpdate(update: any) {
     }
     await logActivity('member', member.id, 'telegram.file', `${doc.file_name} → ${note.slice(0, 120)}`);
     const instruction = text.replace(/#\w+/g, '').trim();
-    if (instruction.length > 8) { const ack = await handleMemberText(member, 'telegram', chatId, `${instruction}\n(File terlampir: ${doc.file_name})`); return reply(conv.id, chatId, `${note}\n\n${ack}`, key('fileack')); }
+    if (instruction.length > 8) { const ack = await handleMemberText(member, 'telegram', chatId, `${instruction}\n(File terlampir: ${doc.file_name})`, captureOpts); return reply(conv.id, chatId, `${note}\n\n${ack}`, key('fileack')); }
     return reply(conv.id, chatId, note, key('file'));
   }
   if (!text.trim()) return;
-  const answer = await handleMemberText(member, 'telegram', chatId, text);
+  const answer = await handleMemberText(member, 'telegram', chatId, text, captureOpts);
   await reply(conv.id, chatId, answer, key('ack'));
 }

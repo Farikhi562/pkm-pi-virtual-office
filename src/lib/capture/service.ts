@@ -12,17 +12,23 @@
 import { z } from 'zod';
 import { and, asc, desc, eq, inArray, isNull, or, lt } from 'drizzle-orm';
 import { db, schema } from '@/db';
-import { generate } from '@/lib/llm/manager';
-import { dbProviderStore } from '@/lib/llm/store';
+import { managedGenerate } from '@/lib/llm/managed';
 import { can, type Actor } from '@/lib/rbac';
 import { logActivity, notify } from '@/lib/audit';
 import { createApproval, getTask, updateTask } from '@/lib/services/core';
 import { addInteraction, addIssue, addPartner, PARTNER_STATUSES, updatePartner } from '@/lib/services/domains';
 import { CATEGORIES } from '@/lib/finance/calc';
 import { taskCode, todayISO } from '@/lib/util';
+import { CAPTURE_FAILURE_REPLY, detectProjectUpdate, type ProjectUpdateExtraction } from './projectUpdate';
 
 type Member = Pick<typeof schema.members.$inferSelect, 'id' | 'fullName' | 'division' | 'role'>;
 export type Capture = typeof schema.captures.$inferSelect;
+export interface CaptureOptions {
+  /** Traceable reference of the external message, e.g. telegram:<chatId>:<messageId>. */
+  sourceRef?: string | null;
+  /** Unique key so the same external message/update is never captured twice. */
+  idempotencyKey?: string | null;
+}
 const isoDate = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 const rec = z.discriminatedUnion('type', [
   z.object({ type: z.literal('partner_update'), partnerName: z.string().min(2).max(200), summary: z.string().min(2).max(2000), status: z.enum(PARTNER_STATUSES).nullish(), date: isoDate.nullish(), channel: z.string().max(40).nullish(), nextFollowUp: isoDate.nullish(), ownerName: z.string().max(200).nullish(), contact: z.string().max(300).nullish(), address: z.string().max(500).nullish() }),
@@ -51,7 +57,7 @@ async function context(member: Member) {
 
 export async function understand(text: string, member: Member): Promise<Parsed> {
   const ctx = await context(member);
-  const res = await generate({
+  const res = await managedGenerate({
     system: `You read short chat messages from a member of an Indonesian PKM-PI student team (${member.fullName}, ${member.division}) and turn INFORMATION into structured records for the project database. Today is ${todayISO()} (Asia/Jakarta).
 Decide the intent: "info" (they report something that happened / a fact to remember), "request" (they ask the AI to do something), "both", or "chat" (greeting, thanks, small talk).
 Record types (use only what the message clearly says; never invent names, amounts, dates or statuses):
@@ -66,7 +72,7 @@ Known partners: ${ctx.partners.map((p) => `#${p.id} ${p.name} (${p.status})`).jo
 Open tasks of this member: ${ctx.tasks.map((t) => `${taskCode(t.id)} ${t.title} (${t.status})`).join('; ') || 'none'}.
 Return ONLY JSON: {"intent":"info","records":[...],"request":null,"reply":"...","confidence":0.9}`,
     prompt: text.slice(0, 2000), maxTokens: 700, light: true, honesty: false,
-  }, { store: dbProviderStore });
+  });
   const m = /```json\s*([\s\S]*?)```/i.exec(res.text) ?? /(\{[\s\S]*\})/.exec(res.text);
   if (!m) throw new Error('The AI did not return structured data.');
   const raw = JSON.parse(m[1]);
@@ -92,9 +98,9 @@ async function findTask(ref: string, member: Member) {
 }
 
 type Applied = Capture['applied'][number];
-async function applyRecords(cap: Capture, member: Member, records: Parsed['records']): Promise<{ applied: Applied[]; lines: string[]; approval: boolean }> {
+async function applyRecords(cap: Capture, member: Member, records: Parsed['records']): Promise<{ applied: Applied[]; lines: string[]; approval: boolean; failures: string[] }> {
   const actor: Actor = { id: member.id, role: member.role, division: member.division };
-  const applied: Applied[] = []; const lines: string[] = []; let approval = false;
+  const applied: Applied[] = []; const lines: string[] = []; const failures: string[] = []; let approval = false;
   for (const r of records) {
     try {
       if (r.type === 'partner_update') {
@@ -153,39 +159,230 @@ async function applyRecords(cap: Capture, member: Member, records: Parsed['recor
         applied.push({ table: 'note', id: 0, created: false, label: r.topic });
         lines.push(`🗒 Catatan (${r.topic}): ${r.text}`);
       }
-    } catch (e: any) { lines.push(`⚠️ Gagal mencatat ${r.type}: ${String(e.message).slice(0, 140)}`); }
+    } catch (e: any) { const msg = String(e.message).slice(0, 140); failures.push(`${r.type}: ${msg}`); lines.push(`⚠️ Gagal mencatat ${r.type}: ${msg}`); }
   }
-  return { applied, lines, approval };
+  return { applied, lines, approval, failures };
 }
 
-export interface CaptureOutcome { capture: Capture; reply: string; request: string | null }
+export interface CaptureOutcome { capture: Capture; reply: string; request: string | null; duplicate?: boolean; failed?: boolean }
 
-/** Store first (nothing is lost), then understand + apply. */
-export async function captureMessage(member: Member, source: string, text: string): Promise<CaptureOutcome> {
-  const [cap] = await db.insert(schema.captures).values({ memberId: member.id, source, text: text.slice(0, 4000) }).returning();
+const SOURCE_LABELS: Record<string, string> = { telegram: 'Telegram', whatsapp: 'WhatsApp', command: '/catat', app: 'Aplikasi' };
+const SUCCESS_OPENING: Record<ProjectUpdateExtraction['category'], string> = {
+  perkembangan_mitra: 'Siap, informasi perkembangan mitra sudah tercatat di database proyek.',
+  informasi_mitra: 'Siap, informasi perkembangan mitra sudah tercatat di database proyek.',
+  keputusan_proyek: 'Siap, keputusan proyek sudah tercatat di database proyek.',
+  update_tugas: 'Siap, update tugas sudah tercatat di database proyek.',
+  kegiatan_proyek: 'Siap, informasi kegiatan proyek sudah tercatat di database proyek.',
+  proposal: 'Siap, informasi proposal sudah tercatat di database proyek.',
+};
+
+function errorText(e: unknown): string {
+  return String((e as any)?.message ?? e).slice(0, 500);
+}
+
+function failedOutcome(cap: Capture, error: unknown): CaptureOutcome {
+  console.error('[capture] database write failed:', errorText(error));
+  const msg = errorText(error);
+  return {
+    capture: { ...cap, status: 'failed', reply: CAPTURE_FAILURE_REPLY, error: msg, processedAt: new Date() },
+    reply: CAPTURE_FAILURE_REPLY,
+    request: null,
+    failed: true,
+  };
+}
+
+function existingOutcome(cap: Capture): CaptureOutcome {
+  const reply = cap.reply || (cap.status === 'applied' ? 'Siap, informasi sudah tercatat di database proyek.' : CAPTURE_FAILURE_REPLY);
+  return { capture: cap, reply, request: null, duplicate: true };
+}
+
+function buildProjectUpdateConfirmation(cap: Capture, member: Member, extraction: ProjectUpdateExtraction, sideLines: string[]): string {
+  const isPartner = extraction.category === 'perkembangan_mitra' || extraction.category === 'informasi_mitra';
+  const unknown = (v: string | null) => v && v.trim() ? v : 'belum diketahui';
+  const summary = [
+    `• Kategori: ${extraction.categoryLabel}`,
+    `• Fakta: ${extraction.facts}`,
+    ...(isPartner ? [
+      `• Nama resmi mitra: ${unknown(extraction.officialPartnerName)}`,
+      `• Lokasi: ${unknown(extraction.location)}`,
+      `• Status kerja sama: ${unknown(extraction.cooperationStatus)}`,
+    ] : []),
+    ...(extraction.dateText ? [`• Waktu disebut: ${extraction.dateText}`] : []),
+    ...(extraction.personName ? [`• Orang disebut: ${extraction.personName}`] : []),
+    ...(extraction.taskObject ? [`• Objek: ${extraction.taskObject}`] : []),
+    ...(extraction.status ? [`• Status: ${extraction.status}`] : []),
+    ...(extraction.decision ? [`• Keputusan: ${extraction.decision}`] : []),
+    ...(extraction.activity ? [`• Kegiatan: ${extraction.activity}`] : []),
+    ...sideLines.map((l) => `• ${l.replace(/<\/?b>/g, '')}`),
+    `• Sumber: ${SOURCE_LABELS[cap.source] ?? cap.source}${cap.sourceRef ? ` (${cap.sourceRef})` : ''}`,
+    `• Dicatat oleh: ${member.fullName} (${member.id})`,
+    `• Referensi catatan: CAP-${cap.id}`,
+  ];
+  return `${SUCCESS_OPENING[extraction.category]}\n\nRingkasan yang disimpan:\n${summary.join('\n')}\n\nSalah catat? Balas /salah ${cap.id}`;
+}
+
+async function applyProjectUpdate(cap: Capture, member: Member, extraction: ProjectUpdateExtraction): Promise<CaptureOutcome> {
+  const extraRecords: Parsed['records'] = [];
+  // Preserve the existing structured partner pipeline when a concrete business name was explicitly mentioned.
+  // Unknown details (official name, owner, address, date, cooperation status) stay empty in the extraction.
+  const isPartner = extraction.category === 'perkembangan_mitra' || extraction.category === 'informasi_mitra';
+  if (isPartner && extraction.mentionedName) {
+    extraRecords.push({
+      type: 'partner_update',
+      partnerName: extraction.mentionedName,
+      summary: extraction.facts,
+      status: extraction.cooperationStatus && /(setuju|sepakat|deal)/i.test(extraction.cooperationStatus) ? 'agreed' : undefined,
+    });
+  }
+
+  let applied: Applied[] = []; let sideLines: string[] = []; let failures: string[] = [];
+  if (extraRecords.length) {
+    const res = await applyRecords(cap, member, extraRecords);
+    applied = res.applied; sideLines = res.lines; failures = res.failures;
+  }
+
+  const storedExtraction = {
+    ...extraction,
+    projectUpdate: extraction,
+    extractionSource: 'rules',
+  };
+
+  if (failures.length) {
+    try {
+      const [c] = await db.update(schema.captures).set({
+        status: 'failed', intent: 'info', extracted: storedExtraction, applied,
+        reply: CAPTURE_FAILURE_REPLY, error: failures.join('; ').slice(0, 500), processedAt: new Date(),
+      }).where(eq(schema.captures.id, cap.id)).returning();
+      if (!c) return failedOutcome(cap, new Error(failures.join('; ')));
+      return { capture: c, reply: CAPTURE_FAILURE_REPLY, request: null, failed: true };
+    } catch (e) {
+      return failedOutcome(cap, e);
+    }
+  }
+
+  // The capture row itself is the durable team note/project update; mark it applied only after the write succeeds.
+  const appliedWithNote: Applied[] = [...applied, { table: 'captures', id: cap.id, created: true, label: `project update ${extraction.categoryLabel}` }];
+  const reply = buildProjectUpdateConfirmation(cap, member, extraction, sideLines);
+  try {
+    const [c] = await db.update(schema.captures).set({
+      status: 'applied', intent: 'info', extracted: storedExtraction, applied: appliedWithNote,
+      reply, error: null, processedAt: new Date(),
+    }).where(eq(schema.captures.id, cap.id)).returning();
+    if (!c) return failedOutcome(cap, new Error('Capture row could not be updated.'));
+    await logActivity('member', member.id, 'capture.project_update', `CAP-${cap.id}: ${extraction.categoryLabel} — ${extraction.facts.slice(0, 120)}`).catch(() => {});
+    return { capture: c, reply, request: null };
+  } catch (e) {
+    return failedOutcome(cap, e);
+  }
+}
+
+/** Store first (nothing is lost), then understand + apply. Idempotent when an idempotencyKey is supplied. */
+export async function captureMessage(member: Member, source: string, text: string, opts: CaptureOptions = {}): Promise<CaptureOutcome> {
+  const cleanText = text.slice(0, 4000);
+  const key = opts.idempotencyKey?.trim() || null;
+  const sourceRef = opts.sourceRef?.trim() || null;
+
+  if (key) {
+    try {
+      const [existing] = await db.select().from(schema.captures).where(eq(schema.captures.idempotencyKey, key));
+      if (existing) return existingOutcome(existing);
+    } catch (e) {
+      return failedOutcome({ id: 0, memberId: member.id, source, text: cleanText, sourceRef, idempotencyKey: key, status: 'failed', intent: null, extracted: null, applied: [], reply: null, error: null, attempts: 0, createdAt: new Date(), processedAt: null }, e);
+    }
+  }
+
+  let cap: Capture;
+  try {
+    if (key) {
+      const rows = await db.insert(schema.captures).values({ memberId: member.id, source, text: cleanText, sourceRef, idempotencyKey: key })
+        .onConflictDoNothing({ target: schema.captures.idempotencyKey }).returning();
+      if (!rows.length) {
+        const [existing] = await db.select().from(schema.captures).where(eq(schema.captures.idempotencyKey, key));
+        if (existing) return existingOutcome(existing);
+        throw new Error('Idempotent capture conflict without an existing row.');
+      }
+      cap = rows[0];
+    } else {
+      const [row] = await db.insert(schema.captures).values({ memberId: member.id, source, text: cleanText, sourceRef }).returning();
+      cap = row;
+    }
+  } catch (e) {
+    return failedOutcome({ id: 0, memberId: member.id, source, text: cleanText, sourceRef, idempotencyKey: key, status: 'failed', intent: null, extracted: null, applied: [], reply: null, error: null, attempts: 0, createdAt: new Date(), processedAt: null }, e);
+  }
   return processCapture(cap, member);
 }
 
 export async function processCapture(cap: Capture, member?: Member): Promise<CaptureOutcome> {
   member ??= (await db.select().from(schema.members).where(eq(schema.members.id, cap.memberId)))[0];
+
+  // Deterministic project-update detection runs before the LLM so informal Telegram updates are never lost
+  // when the AI provider is unavailable or misclassifies them as chat.
+  const detected = detectProjectUpdate(cap.text);
+  if (detected?.kind === 'chat') {
+    try {
+      const [c] = await db.update(schema.captures).set({
+        status: 'chat', intent: 'chat', extracted: { intent: 'chat', projectUpdate: null }, reply: detected.reply, processedAt: new Date(),
+      }).where(eq(schema.captures.id, cap.id)).returning();
+      return { capture: c ?? cap, reply: detected.reply, request: null };
+    } catch (e) {
+      return failedOutcome(cap, e);
+    }
+  }
+  if (detected?.kind === 'ambiguous') {
+    try {
+      const [c] = await db.update(schema.captures).set({
+        status: 'ignored', intent: 'clarify', extracted: { intent: 'clarify', ambiguous: true, projectUpdate: null }, reply: detected.reply, processedAt: new Date(),
+      }).where(eq(schema.captures.id, cap.id)).returning();
+      return { capture: c ?? cap, reply: detected.reply, request: null };
+    } catch (e) {
+      return failedOutcome(cap, e);
+    }
+  }
+  if (detected?.kind === 'project_update') return applyProjectUpdate(cap, member, detected.extraction);
+
   let parsed: Parsed;
   try { parsed = await understand(cap.text, member); }
   catch (e: any) {
-    const [c] = await db.update(schema.captures).set({ status: 'pending', attempts: cap.attempts + 1, error: String(e.message).slice(0, 300) }).where(eq(schema.captures.id, cap.id)).returning();
-    return { capture: c, request: null, reply: `📥 Pesanmu aku simpan dulu (CAP-${cap.id}). AI-nya lagi nggak tersedia, nanti diproses otomatis di latar belakang dan kamu dikabari.` };
+    try {
+      const [c] = await db.update(schema.captures).set({ status: 'pending', attempts: cap.attempts + 1, error: String(e.message).slice(0, 300) }).where(eq(schema.captures.id, cap.id)).returning();
+      return { capture: c, request: null, reply: `📥 Pesanmu aku simpan dulu (CAP-${cap.id}). AI-nya lagi nggak tersedia, nanti diproses otomatis di latar belakang dan kamu dikabari.` };
+    } catch (e2) {
+      return failedOutcome(cap, e2);
+    }
   }
   if (parsed.intent === 'chat' && !parsed.records.length) {
-    const [c] = await db.update(schema.captures).set({ status: 'chat', intent: 'chat', extracted: parsed, processedAt: new Date() }).where(eq(schema.captures.id, cap.id)).returning();
-    return { capture: c, request: null, reply: parsed.reply ?? '👍' };
+    try {
+      const [c] = await db.update(schema.captures).set({ status: 'chat', intent: 'chat', extracted: parsed, processedAt: new Date() }).where(eq(schema.captures.id, cap.id)).returning();
+      return { capture: c, request: null, reply: parsed.reply ?? '👍' };
+    } catch (e) {
+      return failedOutcome(cap, e);
+    }
   }
-  const { applied, lines, approval } = parsed.records.length ? await applyRecords(cap, member, parsed.records) : { applied: [], lines: [], approval: false };
+  const { applied, lines, approval, failures } = parsed.records.length
+    ? await applyRecords(cap, member, parsed.records)
+    : { applied: [] as Applied[], lines: [] as string[], approval: false, failures: [] as string[] };
+  if (failures.length && !applied.length) {
+    try {
+      const [c] = await db.update(schema.captures).set({
+        status: 'failed', intent: parsed.intent, extracted: parsed, applied: [],
+        reply: CAPTURE_FAILURE_REPLY, error: failures.join('; ').slice(0, 500), processedAt: new Date(),
+      }).where(eq(schema.captures.id, cap.id)).returning();
+      return { capture: c ?? cap, reply: CAPTURE_FAILURE_REPLY, request: null, failed: true };
+    } catch (e) {
+      return failedOutcome(cap, e);
+    }
+  }
   const status = applied.length ? (approval ? 'needs_approval' : 'applied') : parsed.request ? 'request' : 'ignored';
   const reply = lines.length
     ? `📝 Dicatat (CAP-${cap.id}):\n${lines.map((l) => `• ${l.replace(/<\/?b>/g, '')}`).join('\n')}\n\nSalah catat? Balas /salah ${cap.id}`
     : parsed.request ? '' : `Aku nggak yakin ada info yang perlu dicatat dari pesan ini — coba tulis lebih jelas ya (mis. nama mitra, apa yang terjadi, kapan).`;
-  const [c] = await db.update(schema.captures).set({ status, intent: parsed.intent, extracted: parsed, applied, reply, processedAt: new Date(), error: null }).where(eq(schema.captures.id, cap.id)).returning();
-  if (applied.length) await logActivity('member', member.id, 'capture.apply', `CAP-${cap.id}: ${applied.map((a) => a.label).join(', ')}`);
-  return { capture: c, reply, request: parsed.intent === 'request' || parsed.intent === 'both' ? (parsed.request ?? cap.text) : null };
+  try {
+    const [c] = await db.update(schema.captures).set({ status, intent: parsed.intent, extracted: parsed, applied, reply, processedAt: new Date(), error: null }).where(eq(schema.captures.id, cap.id)).returning();
+    if (applied.length) await logActivity('member', member.id, 'capture.apply', `CAP-${cap.id}: ${applied.map((a) => a.label).join(', ')}`).catch(() => {});
+    return { capture: c ?? cap, reply, request: parsed.intent === 'request' || parsed.intent === 'both' ? (parsed.request ?? cap.text) : null };
+  } catch (e) {
+    return failedOutcome(cap, e);
+  }
 }
 
 export async function undoCapture(actor: Actor, id: number): Promise<string> {

@@ -37,6 +37,13 @@ export class NoProviderAvailableError extends Error {
   }
 }
 
+export class ResourceBudgetError extends Error {
+  constructor(public readonly kind: 'concurrency' | 'exhausted' | 'priority', message: string, public readonly retryAt: number | null) {
+    super(message);
+    this.name = 'ResourceBudgetError';
+  }
+}
+
 export interface HealthResult { ok: boolean; message: string; models?: string[] }
 
 export interface LLMProvider {

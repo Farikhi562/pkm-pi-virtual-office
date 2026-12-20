@@ -71,7 +71,8 @@ async function handleInbound(m: any, name: string) {
   const linked = await memberFor('whatsapp', from);
   const conv = await upsertConversation('whatsapp', from, { name, externalId: from }, linked?.member.id ?? null);
   const text: string = m.text?.body ?? m.document?.caption ?? m.image?.caption ?? m.button?.text ?? m.interactive?.button_reply?.title ?? '';
-  const inbound = await recordMessage({ conversationId: conv.id, direction: 'in', body: text || `[${m.type}]`, status: 'received', externalId: m.id, author: 'contact' });
+  const inboundKey = m.id ? `wa:${m.id}:in` : undefined;
+  const inbound = await recordMessage({ conversationId: conv.id, direction: 'in', body: text || `[${m.type}]`, status: 'received', externalId: m.id, idempotencyKey: inboundKey, author: 'contact' });
   if (!inbound) return;   // duplicate webhook
   const fresh = { ...conv, lastInboundAt: new Date() };
   const replyTo = async (t: string, key: string, attachments: any[] = []) => {
@@ -118,5 +119,6 @@ async function handleInbound(m: any, name: string) {
     return replyTo(note, 'file');
   }
   if (!text.trim()) return;
-  return replyTo(await handleMemberText(member, 'whatsapp', from, text), 'ack');
+  const captureOpts = m.id ? { sourceRef: `whatsapp:${from}:${m.id}`, idempotencyKey: inboundKey } : {};
+  return replyTo(await handleMemberText(member, 'whatsapp', from, text, captureOpts), 'ack');
 }

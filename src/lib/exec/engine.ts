@@ -9,10 +9,9 @@ import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { db, schema } from '@/db';
 import { publish } from '@/lib/events';
 import { logActivity, notify } from '@/lib/audit';
-import { generate } from '@/lib/llm/manager';
-import { dbProviderStore } from '@/lib/llm/store';
+import { managedGenerate } from '@/lib/llm/managed';
 import { anyProviderReady } from '@/lib/llm/health';
-import { NoProviderAvailableError } from '@/lib/llm/types';
+import { NoProviderAvailableError, ResourceBudgetError } from '@/lib/llm/types';
 import { setAgentStatus } from '@/lib/agents/orchestrator';
 import { createApproval } from '@/lib/services/core';
 import { artCode } from '@/lib/files';
@@ -41,7 +40,7 @@ async function patch(id: number, v: Partial<Execution>) {
 }
 
 // ------------------------------------------------------------------ create / control
-export async function createExecution(input: { agentId: string; instruction: string; requestedBy: string | null; channel?: string; channelRef?: string | null; parentId?: number | null; workflowId?: string; plan?: { goal: string; steps: PlanStep[] } }) {
+export async function createExecution(input: { agentId: string; instruction: string; requestedBy: string | null; channel?: string; channelRef?: string | null; parentId?: number | null; workflowId?: string; autonomous?: boolean; priority?: 'security' | 'user_request' | 'urgent_operations' | 'deadline' | 'project_analysis' | 'creative' | 'experiment'; plan?: { goal: string; steps: PlanStep[] } }) {
   const instruction = input.instruction.trim().slice(0, 4000);
   if (instruction.length < 5) throw new Error('The instruction is empty.');
   const [agent] = await db.select().from(schema.agents).where(eq(schema.agents.id, input.agentId));
@@ -54,7 +53,7 @@ export async function createExecution(input: { agentId: string; instruction: str
   const [ex] = await db.insert(schema.executions).values({ agentId: input.agentId, instruction, requestedBy: input.requestedBy, channel: input.channel ?? 'app', channelRef: input.channelRef ?? null, parentId: input.parentId ?? null, workflowId: input.workflowId ?? null }).returning();
   if (plan) {
     await db.insert(schema.executionSteps).values(plan.steps.map((s, k) => ({ executionId: ex.id, idx: k, stepKey: s.id, tool: s.tool, input: s.input, summary: s.why, idempotencyKey: `exec:${ex.id}:r1:${s.id}` })));
-    await patch(ex.id, { plan: { goal: plan.goal, source: 'workflow', steps: plan.steps }, status: 'EXECUTING', memory: { _round: 1 }, cursor: 0 });
+    await patch(ex.id, { plan: { goal: plan.goal, source: 'workflow', steps: plan.steps }, status: 'EXECUTING', memory: { _round: 1, ...(input.autonomous ? { _autonomous: true, _priority: input.priority ?? 'project_analysis' } : {}) }, cursor: 0 });
   }
   await event(ex, 'queued', `received from ${input.requestedBy ?? (input.parentId ? execCode(input.parentId) : 'system')} via ${ex.channel}: ${instruction.slice(0, 120)}`);
   await logActivity(input.requestedBy ? 'member' : 'agent', input.requestedBy ?? 'coordinator', 'exec.create', `${execCode(ex.id)} → ${agent.name}: ${instruction.slice(0, 160)}`);
@@ -213,11 +212,11 @@ async function makePlan(ex: Execution): Promise<{ goal: string; source: 'ai' | '
   const files = await db.select({ id: schema.artifacts.id, fileName: schema.artifacts.fileName, kind: schema.artifacts.kind, source: schema.artifacts.source }).from(schema.artifacts).orderBy(desc(schema.artifacts.id)).limit(12);
   const catalog = tools.map((t) => `- ${t.name}: ${t.description} Example input: ${JSON.stringify(t.example)}`).join('\n');
   try {
-    const res = await generate({
+    const res = await managedGenerate({
       system: `You are the planner of the AI employee "${ex.agentId}" in a PKM-PI student team. Turn the request into a short executable plan using ONLY these tools. Do not answer the request yourself. Never invent data; when an essential input is missing (e.g. no file uploaded, unclear target), return "missing" with one clear question instead of steps. Steps run in order; references must point to earlier step IDs and the producer must return the required output type. For every media.image, media.carousel, or media.video step, include an earlier social.compose and set fromStep to that step's ID. For social.draft, set fromStep to social.compose and mediaFromStep to a compatible image/carousel/video output; include media.verify for attached media first. Do not infer IDs from the step's position. Give every step a unique descriptive ID. Always finish with verification steps for files you create. Max ${MAX_STEPS} steps.\n\nTOOLS:\n${catalog}`,
       prompt: `REQUEST: ${ex.instruction}\n${inputs.length ? `ADDITIONAL INPUT FROM THE TEAM: ${inputs.map((x) => x.text).join(' | ')}\n` : ''}${done.length ? `ALREADY DONE (do not repeat): ${done.map((d) => `${d.stepKey} ${d.tool}: ${d.summary}`).join(' | ')}\n` : ''}CONTEXT: (team.notes has the latest facts members reported in chat) active guideline: ${guide ? `${kbCode(guide.id)} "${guide.title}"` : 'NONE uploaded'}; files: ${files.map((f) => `${artCode(f.id)} ${f.fileName} (${f.kind}, ${f.source})`).join(', ') || 'none'}.\n${pb ? `RECOMMENDED PLAN (adapt if needed): ${JSON.stringify(pb.steps)}\n` : ''}\nReturn ONLY JSON:\n\`\`\`json\n{"goal":"...","steps":[{"id":"s1","tool":"tool.name","input":{},"why":"..."}],"missing":null}\n\`\`\``,
       maxTokens: 1400, honesty: false,
-    }, { store: dbProviderStore });
+    }, { priority: ex.memory?._autonomous ? (ex.memory?._priority ?? 'project_analysis') : 'user_request' });
     const j = parseJson(res.text);
     if (j?.missing && (!Array.isArray(j.steps) || !j.steps.length)) return { missing: String(j.missing).slice(0, 600) };
     if (Array.isArray(j?.steps) && j.steps.length) {
@@ -226,6 +225,7 @@ async function makePlan(ex: Execution): Promise<{ goal: string; source: 'ai' | '
       if (checked.steps.length) return { goal: String(j.goal ?? pb?.goal ?? 'Task').slice(0, 200), source: 'ai', steps: checked.steps };
     }
   } catch (e) {
+    if (e instanceof ResourceBudgetError) throw e;
     if (e instanceof NoProviderAvailableError && !pb) throw e;
   }
   if (pb) {
@@ -288,7 +288,7 @@ export async function runSlice(id: number, budgetMs = 200_000) {
       const pre = await anyProviderReady();
       if (!pre.ready && !playbook(ex.agentId, ex.instruction)) return await blockOnProvider(ex, pre.reason);
       let p;
-      try { p = await makePlan(ex); } catch (e: any) { if (e instanceof NoProviderAvailableError) return await blockOnProvider(ex, e.message); throw e; }
+      try { p = await makePlan(ex); } catch (e: any) { if (e instanceof ResourceBudgetError) return await blockOnProvider(ex, e.message, 'budget'); if (e instanceof NoProviderAvailableError) return await blockOnProvider(ex, e.message); throw e; }
       if ('missing' in p) {
         await patch(ex.id, { status: 'WAITING_INPUT', waitingFor: p.missing });
         await event(ex, 'waiting_input', p.missing);
@@ -379,6 +379,10 @@ export async function runSlice(id: number, budgetMs = 200_000) {
           await finishStep(ex, next, 'done', r.output, r.summary, null);
           ex = await getExecution(ex.id);
         } catch (e: any) {
+          if (e instanceof ResourceBudgetError) {
+            await db.update(schema.executionSteps).set({ status: 'pending', startedAt: null }).where(eq(schema.executionSteps.id, next.id));
+            return await blockOnProvider(ex, e.message, 'budget');
+          }
           if (e instanceof NoProviderAvailableError) {
             await db.update(schema.executionSteps).set({ status: 'pending', startedAt: null }).where(eq(schema.executionSteps.id, next.id));
             return await blockOnProvider(ex, e.message);
@@ -451,10 +455,10 @@ async function waitState(ex: Execution, agent: { id: string }, status: 'WAITING_
   await patch(ex.id, { status, waitingFor: why });
   await setAgentStatus(agent.id, 'WAITING_APPROVAL', `${execCode(ex.id)}: ${why}`.slice(0, 280), null);
 }
-async function blockOnProvider(ex: Execution, reason: string) {
-  await patch(ex.id, { status: 'BLOCKED', waitingFor: 'provider', error: `AI provider unavailable — progress saved, will resume automatically. ${reason}`.slice(0, 900) });
-  await event(ex, 'waiting_provider', 'no free AI provider available; checkpoint saved');
-  await setAgentStatus(ex.agentId, 'IDLE', 'AI provider unavailable — work saved', null);
+async function blockOnProvider(ex: Execution, reason: string, waitFor: 'provider' | 'budget' = 'provider') {
+  await patch(ex.id, { status: 'BLOCKED', waitingFor: waitFor, error: `${waitFor === 'budget' ? 'AI budget limit' : 'AI provider unavailable'} — progress saved; execution will resume when available. ${reason}`.slice(0, 900) });
+  await event(ex, waitFor === 'budget' ? 'waiting_budget' : 'waiting_provider', `${waitFor === 'budget' ? 'AI resource budget reached' : 'no free AI provider available'}; checkpoint saved`);
+  await setAgentStatus(ex.agentId, 'IDLE', waitFor === 'budget' ? 'AI budget restricted — work saved' : 'AI provider unavailable — work saved', null);
 }
 
 function resolveRefs(input: any, memory: Record<string, any>): any {
@@ -631,6 +635,12 @@ export async function drainExecutions(budgetMs = 230_000) {
 
 /** Called by housekeeping: resume runs blocked only by the AI provider once one is available again. */
 export async function execHousekeeping() {
+  const { budgetCanStart } = await import('@/lib/llm/resourceBudget');
+  const budgetBlocked = await db.select().from(schema.executions).where(and(eq(schema.executions.status, 'BLOCKED'), eq(schema.executions.waitingFor, 'budget'))).limit(10);
+  for (const b of budgetBlocked) {
+    const priority = (b.memory?._priority ?? (b.memory?._autonomous ? 'project_analysis' : 'user_request')) as any;
+    if ((await budgetCanStart(priority)).allowed) { await patch(b.id, { status: b.plan ? 'EXECUTING' : 'QUEUED', waitingFor: null, error: null }); await event(b, 'resumed', 'AI budget permits this job again; resuming from checkpoint'); }
+  }
   const blocked = await db.select().from(schema.executions).where(and(eq(schema.executions.status, 'BLOCKED'), eq(schema.executions.waitingFor, 'provider'))).limit(10);
   if (blocked.length && (await anyProviderReady()).ready) {
     for (const b of blocked) { await patch(b.id, { status: b.plan ? 'EXECUTING' : 'QUEUED', waitingFor: null, error: null }); await event(b, 'resumed', 'a free provider is available again; resuming from checkpoint'); }

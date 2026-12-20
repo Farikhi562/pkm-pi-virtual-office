@@ -16,7 +16,7 @@ export function classifyError(e: any): ErrorClass {
 }
 export const RETRYABLE: ErrorClass[] = ['transient', 'rate_limited'];
 export const MAX_ATTEMPTS = 3;
-const TIMEOUTS: [RegExp, number][] = [[/^document\.write$|^proposal\.review$/, 170_000], [/^spreadsheet\.|^document\./, 120_000], [/^knowledge\.|^evidence\.|^task\.|^project\.|^finance\./, 60_000], [/^channel\.|^notify\.|^social\./, 45_000]];
+const TIMEOUTS: [RegExp, number][] = [[/^media\.video$/, 180_000], [/^document\.write$|^proposal\.review$/, 170_000], [/^spreadsheet\.|^document\.|^media\./, 120_000], [/^knowledge\.|^evidence\.|^task\.|^project\.|^finance\./, 60_000], [/^channel\.|^notify\.|^social\./, 45_000]];
 export const toolTimeout = (tool: string) => TIMEOUTS.find(([r]) => r.test(tool))?.[1] ?? 90_000;
 export function withTimeout<T>(p: Promise<T>, ms: number, tool: string): Promise<T> {
   let t: NodeJS.Timeout;

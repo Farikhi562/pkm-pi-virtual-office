@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { generate, usableProviders, type ProviderStore } from '@/lib/llm/manager';
-import { NoProviderAvailableError, ProviderError, type LLMProvider, type ProviderSettings } from '@/lib/llm/types';
+import { NoProviderAvailableError, ProviderError, ResourceBudgetError, type LLMProvider, type ProviderSettings } from '@/lib/llm/types';
 
 function settings(id: any, priority: number, extra: Partial<ProviderSettings> = {}): ProviderSettings {
   return { id, enabled: true, priority, baseUrl: null, model: id === 'ollama' ? 'llama3.2:3b' : id === 'gemini' ? 'gemini-flash-latest' : 'llama-3.1-8b-instant', lightModel: null, apiKey: 'k', allowlist: ['gemini-flash-latest', 'llama-3.1-8b-instant'], verifiedFree: [], rateLimitedUntil: null, ...extra };
@@ -38,6 +38,23 @@ describe('provider manager', () => {
     const p: LLMProvider = { ...ok('groq', ''), generate: async (_s, model) => { if (calls++ === 0) throw new ProviderError('rate_limit', '429', 2); return { text: 'second try', provider: 'groq', model }; } };
     const r = await generate({ system: 's', prompt: 'p' }, { store, providers: { groq: p } as any, sleep: async (ms) => { slept.push(ms); } });
     expect(r.text).toBe('second try'); expect(slept).toEqual([2000]);
+  });
+  it('stops a repeated provider failure at the configured retry count', async () => {
+    const { store } = memStore([settings('groq', 1)]);
+    let calls = 0;
+    const p: LLMProvider = { ...ok('groq', ''), generate: async () => { calls++; throw new ProviderError('rate_limit', '429', 1); } };
+    await expect(generate({ system: 's', prompt: 'p' }, { store, providers: { groq: p } as any, maxRetries: 2, sleep: async () => {} })).rejects.toBeInstanceOf(NoProviderAvailableError);
+    expect(calls).toBe(3); // initial provider call + at most two retries
+  });
+  it('does not call a provider when the resource budget rejects the reservation', async () => {
+    const { store } = memStore([settings('groq', 1)]);
+    let calls = 0;
+    const p: LLMProvider = { ...ok('groq', ''), generate: async () => { calls++; return { text: 'unexpected', provider: 'groq', model: 'x' }; } };
+    await expect(generate({ system: 's', prompt: 'p' }, {
+      store, providers: { groq: p } as any,
+      budget: { reserve: async () => { throw new ResourceBudgetError('exhausted', 'cap reached', Date.now() + 60_000); }, settle: async () => {} },
+    })).rejects.toBeInstanceOf(ResourceBudgetError);
+    expect(calls).toBe(0);
   });
   it('throws NoProviderAvailableError (no fake output) when every provider fails', async () => {
     const { store } = memStore([settings('ollama', 1), settings('groq', 2)]);

@@ -218,11 +218,17 @@ export async function socialMediaAction(_: ActionState, fd: FormData) {
     const me = await requireMember();
     const id = Number(fd.get('contentId'));
     if (s(fd, 'op') === 'attach') {
-      const { bytes, name } = await fileBytes(fd.get('file'));
-      const a = await saveArtifact(bytes, { title: name, fileName: name, source: 'upload', createdBy: me.id });
-      if (!['jpg', 'png'].includes(a.kind)) throw new UserError('Attach a JPEG image.');
-      await db.update(schema.socialContents).set({ mediaArtifactId: a.id }).where(eq(schema.socialContents.id, id));
-      revalidatePath('/social'); return `Image ${artCode(a.id)} attached.`;
+      const files = fd.getAll('file').filter((f) => typeof f !== 'string' && (f as File).size) as File[];
+      if (!files.length) throw new UserError('Choose image (JPEG) or video (MP4) file(s).');
+      const savedIds: number[] = [];
+      for (const f of files.slice(0, 10)) {
+        const bytes = new Uint8Array(await f.arrayBuffer());
+        const a = await saveArtifact(bytes, { title: f.name, fileName: f.name, source: 'upload', createdBy: me.id, maxBytes: 30 * 1024 * 1024 });
+        if (!['jpg', 'png', 'webp', 'mp4'].includes(a.kind)) throw new UserError('Attach JPEG image(s) for post/carousel or MP4 video for Reels.');
+        savedIds.push(a.id);
+      }
+      await db.update(schema.socialContents).set({ mediaArtifactId: savedIds[0], mediaArtifactIds: savedIds.length >= 2 ? savedIds : [], ...(savedIds.length >= 2 ? { format: 'carousel' } : {}) }).where(eq(schema.socialContents.id, id));
+      revalidatePath('/social'); return `${savedIds.length} media file(s) attached (${savedIds.map(artCode).join(', ')}).`;
     }
     const { requestPublish } = await import('@/lib/channels/instagram');
     const ap = await requestPublish(actorOf(me), id);

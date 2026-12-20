@@ -22,6 +22,11 @@ export interface GenerateOptions {
   timeoutMs?: number;
   sleep?: (ms: number) => Promise<void>;
   onFallback?: (from: ProviderId, reason: string) => void;
+  maxRetries?: number;
+  budget?: {
+    reserve(provider: ProviderId, model: string, req: LLMRequest): Promise<string>;
+    settle(id: string, result?: LLMResult): Promise<void>;
+  };
 }
 
 export interface GenerateOutcome extends LLMResult { fallbacks: { provider: ProviderId; reason: string }[] }
@@ -64,16 +69,19 @@ export async function generate(req0: LLMRequest, opt: GenerateOptions): Promise<
     }
     let model = pickModel(s, req)!;
     if (model !== s.model && !checkFreeModel(s, model).ok) model = s.model!;   // light model must also pass free-only
-    for (let tryNo = 0; tryNo < 2; tryNo++) {
+    for (let tryNo = 0; tryNo <= Math.max(0, opt.maxRetries ?? 1); tryNo++) {
+      // Reserve a provider attempt before any network request so concurrent invocations
+      // cannot pass the hard caps together. A denied reservation is not a provider failure
+      // and must never fall through to another provider.
+      const reservation = opt.budget ? await opt.budget.reserve(s.id, model, req) : undefined;
+      let res: LLMResult;
       try {
-        const res = await registry[s.id].generate(s, model, req, AbortSignal.timeout(timeoutMs));
-        await opt.store.recordRequest(s.id, true, `${model}: ok`);
-        await opt.store.event(s.id, 'success', `${model} answered (${res.outputTokens ?? '?'} output tokens)`);
-        return { ...res, fallbacks: attempts };
+        res = await registry[s.id].generate(s, model, req, AbortSignal.timeout(timeoutMs));
       } catch (e: any) {
+        if (reservation) await opt.budget!.settle(reservation).catch((settleError) => { throw settleError; });
         const err = e instanceof ProviderError ? e : new ProviderError('unavailable', e?.message ?? String(e));
         // Rate-limit-aware retry: wait once when the provider tells us the wait is short.
-        if (err.kind === 'rate_limit' && tryNo === 0 && err.retryAfterSec !== undefined && err.retryAfterSec <= 5) {
+        if (err.kind === 'rate_limit' && tryNo < (opt.maxRetries ?? 1) && err.retryAfterSec !== undefined && err.retryAfterSec <= 5) {
           await opt.store.event(s.id, 'rate_limit', `Short rate limit, retrying in ${err.retryAfterSec}s`);
           await sleep(err.retryAfterSec * 1000);
           continue;
@@ -94,6 +102,10 @@ export async function generate(req0: LLMRequest, opt: GenerateOptions): Promise<
         await opt.store.event(s.id, 'fallback', `Falling back from ${s.id}: ${err.kind}`);
         break;
       }
+      if (reservation) await opt.budget!.settle(reservation, res);
+        await opt.store.recordRequest(s.id, true, `${model}: ok`);
+        await opt.store.event(s.id, 'success', `${model} answered (${res.outputTokens ?? '?'} output tokens)`);
+        return { ...res, fallbacks: attempts };
     }
   }
   if (!candidates.length) attempts.push({ provider: 'ollama', reason: 'no provider is enabled' });

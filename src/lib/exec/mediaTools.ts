@@ -12,8 +12,7 @@
 import { z } from 'zod';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '@/db';
-import { generate } from '@/lib/llm/manager';
-import { dbProviderStore } from '@/lib/llm/store';
+import { managedGenerate } from '@/lib/llm/managed';
 import { artCode, getArtifact, readArtifactBytes, saveArtifact } from '@/lib/files';
 import { generateAiBackground, ImageGenUnavailable } from '@/lib/media/imagegen';
 import { FEED_SIZES, REEL_SIZE, renderCard, verifyJpeg, withJpegComment, type SizeKey } from '@/lib/media/render';
@@ -68,11 +67,11 @@ const socialCompose: ToolDef<{ brief: string; use?: string[]; slides?: number }>
     if (!keys.length) throw new Error('social.compose needs at least one earlier step with project data.');
     const n = i.slides ?? 4;
     const sources = keys.map((k) => `### SOURCE ${k}\n${JSON.stringify(ctx.memory[k]).slice(0, Math.floor(12000 / keys.length))}`).join('\n\n');
-    const res = await generate({
+    const res = await managedGenerate({
       system: `You are ${ctx.agentId}, the social-media employee of a student team (PKM-PI). Write Instagram content ONLY from the sources and the team's request. Never invent numbers, dates, years, competition stages, ministry/university/institution names, partner names, quotations or achievements that are not in the sources. If the data is thin, write modestly about what is really there. Keep a friendly, youthful but professional tone. ${lang()} Answer with ONE JSON object only (no markdown fence): {"title": short internal title, "caption": Instagram caption with line breaks and 3-6 hashtags (max 1500 characters), "headline": image headline (max 70 characters), "points": 2-4 short bullets for the image (max 90 characters each), "slides": exactly ${n} objects {"heading","body"} for a reel/carousel (first = hook, last = call to action), "imagePrompt": English description of an ABSTRACT background mood (colours and shapes only, no people, no text)}.`,
       prompt: `TEAM REQUEST: ${ctx.instruction}\n\nCONTENT BRIEF: ${i.brief}\n\nSOURCES:\n${sources}`,
       maxTokens: 1800, temperature: 0.4,
-    }, { store: dbProviderStore });
+    }, { priority: ctx.memory?._autonomous ? (ctx.memory?._priority ?? 'creative') : 'user_request' });
     const m = /\{[\s\S]*\}/.exec(res.text.replace(/```(?:json)?/g, ''));
     if (!m) throw new Error('The AI did not return JSON for the content. Retrying may help.');
     let raw: any; try { raw = JSON.parse(m[0]); } catch { throw new Error('The AI returned invalid JSON for the content.'); }

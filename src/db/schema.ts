@@ -589,7 +589,9 @@ export const captures = pgTable('captures', {
   id: serial().primaryKey(),
   memberId: text().notNull(),
   source: text().notNull(),                       // telegram | whatsapp | app | command
-  text: text().notNull(),
+  text: text().notNull(),                         // original message as written by the member
+  sourceRef: text(),                              // e.g. telegram:<chatId>:<messageId> (traceable source)
+  idempotencyKey: text().unique(),                // prevents the same external message/update from being captured twice
   status: text().notNull().default('pending'),    // pending | applied | needs_approval | request | chat | ignored | undone | failed
   intent: text(),
   extracted: jsonb().$type<any>(),
@@ -599,4 +601,4 @@ export const captures = pgTable('captures', {
   attempts: integer().notNull().default(0),
   createdAt: now(),
   processedAt: timestamp({ withTimezone: true }),
-}, (t) => [index('captures_member_idx').on(t.memberId, t.createdAt), index('captures_status_idx').on(t.status)]);
+}, (t) => [index('captures_member_idx').on(t.memberId, t.createdAt), index('captures_status_idx').on(t.status), index('captures_source_ref_idx').on(t.source, t.sourceRef)]);

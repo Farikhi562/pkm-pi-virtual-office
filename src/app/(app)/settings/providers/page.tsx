@@ -10,9 +10,10 @@ import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Field, PageHeader } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
 import { PageIntro } from '@/components/guide/PageIntro';
-import { healthCheckAction, imageGenSettingsAction, saveProviderAction, webSearchSettingsAction } from '../../actions';
+import { healthCheckAction, imageGenSettingsAction, saveProviderAction, saveResourceLimitsAction, webSearchSettingsAction } from '../../actions';
 import { webStatus } from '@/lib/web/search';
 import { imageGenStatus } from '@/lib/media/imagegen';
+import { resourceBudgetSnapshot } from '@/lib/llm/resourceBudget';
 import { fmtDateTime } from '@/lib/util';
 
 export const dynamic = 'force-dynamic';
@@ -27,7 +28,7 @@ const HELP: Record<string, React.ReactNode> = {
 export default async function ProvidersPage({ searchParams }: { searchParams: Promise<{ welcome?: string }> }) {
   const me = await requireMember();
   const admin = can(me, 'provider.manage');
-  const [rows, events, ready, web, img] = await Promise.all([db.select().from(schema.providerConfigs), recentProviderEvents(40), anyProviderReady(), webStatus(), imageGenStatus()]);
+  const [rows, events, ready, web, img, budget] = await Promise.all([db.select().from(schema.providerConfigs), recentProviderEvents(40), anyProviderReady(), webStatus(), imageGenStatus(), resourceBudgetSnapshot()]);
   const ram = Math.round(os.totalmem() / 1024 ** 3);
   const rec = ram <= 8 ? 'llama3.2:3b or qwen2.5:3b (light: llama3.2:1b)' : ram <= 16 ? 'llama3.1:8b or qwen2.5:7b (light: llama3.2:3b)' : 'qwen2.5:14b or llama3.1:8b (light: llama3.2:3b)';
   const welcome = (await searchParams).welcome;
@@ -37,6 +38,23 @@ export default async function ProvidersPage({ searchParams }: { searchParams: Pr
       <LiveRefresh />
       <PageHeader title="Pengaturan AI" subtitle="Penyedia AI gratis yang dipakai para agen. Mode gratis terkunci: model tak dikenal atau berbayar ditolak dan aplikasi tidak pernah beralih ke penyedia berbayar." actions={<Badge tone={ready.ready ? 'green' : 'amber'}>{ready.ready ? `aktif: ${ready.reason}` : 'belum ada penyedia siap'}</Badge>} />
       <PageIntro module="providers" />
+      <Card title={<span className="flex items-center gap-2">AI resource budget <Badge tone={budget.status === 'normal' ? 'green' : budget.status === 'low' ? 'blue' : budget.status === 'critical' ? 'amber' : 'red'}>{budget.status} · {Math.round(budget.percent)}%</Badge></span>} className="mb-4">
+        <p className="text-sm text-white/65">Hard call and token caps apply to all LLM requests. At 50%, creative jobs pause; at 75%, only urgent work and above can start; 90% marks the critical threshold; 100% blocks all new calls until a usage window resets. Concurrent calls, per-call duration, and retry count are capped too.</p>
+        <div className="mt-3 grid gap-2 text-xs text-white/60 sm:grid-cols-3">
+          <div className="rounded-lg bg-white/5 p-3">Calls: {budget.usage.day.calls}/{budget.limits.dailyCalls} today · {budget.usage.week.calls}/{budget.limits.weeklyCalls} this week · {budget.usage.month.calls}/{budget.limits.monthlyCalls} this month</div>
+          <div className="rounded-lg bg-white/5 p-3">Input tokens: {budget.usage.day.inputTokens.toLocaleString()}/{budget.limits.dailyInputTokens.toLocaleString()} today</div>
+          <div className="rounded-lg bg-white/5 p-3">Output tokens: {budget.usage.day.outputTokens.toLocaleString()}/{budget.limits.dailyOutputTokens.toLocaleString()} today · active calls {budget.activeCalls}/{budget.limits.maxConcurrentCalls}</div>
+        </div>
+        {admin ? <ActionForm action={saveResourceLimitsAction} className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-4" resetOnSuccess={false}>
+          {([
+            ['dailyCalls', 'LLM calls / day'], ['weeklyCalls', 'LLM calls / week'], ['monthlyCalls', 'LLM calls / month'],
+            ['dailyInputTokens', 'Input tokens / day'], ['weeklyInputTokens', 'Input tokens / week'], ['monthlyInputTokens', 'Input tokens / month'],
+            ['dailyOutputTokens', 'Output tokens / day'], ['weeklyOutputTokens', 'Output tokens / week'], ['monthlyOutputTokens', 'Output tokens / month'],
+            ['maxConcurrentCalls', 'Concurrent calls'], ['maxDurationSeconds', 'Max seconds / call'], ['maxRetries', 'Retries / provider'],
+          ] as const).map(([key, label]) => <Field key={key} label={label}><input className="input" type="number" name={key} min={0} step={1} defaultValue={key === 'maxDurationSeconds' ? Math.round(budget.limits.maxDurationMs / 1000) : (budget.limits as any)[key]} /></Field>)}
+          <div className="sm:col-span-2 xl:col-span-4"><Submit>Save resource limits</Submit></div>
+        </ActionForm> : <p className="mt-3 text-xs text-white/45">Only the team leader can change resource limits.</p>}
+      </Card>
       <Card title={<span className="flex items-center gap-2">Internet search for agents <Badge tone={web.enabled ? 'green' : 'gray'}>{web.enabled ? 'on' : 'off'}</Badge></span>} className="mb-4">
         <p className="text-sm text-white/70">Agents can search the internet with the <b>web.search</b> tool (and you with <code>/web search …</code>). It uses the official <b>Tavily</b> search API — free <i>keyless</i> access out of the box, or a free Tavily key (1,000 searches/month, no credit card) for higher limits. If Tavily is unavailable, only Wikipedia is searched and the result says so. Every internet answer lists its links as [WEB-n] so you can check them.</p>
         <p className="mt-2 text-xs text-white/50">Mode: {web.mode}{web.key ? ` · key ${web.key}` : ''}{web.lastOk ? ` · last success ${fmtDateTime(web.lastOk)}` : ''}{web.lastError ? ` · last problem: ${web.lastError}` : ''}</p>
