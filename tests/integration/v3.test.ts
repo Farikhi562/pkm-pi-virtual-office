@@ -99,7 +99,7 @@ describe('PKM-PI Knowledge Base (real guideline PDF)', () => {
     expect(d.pageCount).toBe(40);
     expect(d.status).toBe('needs_review');                     // tables were found → not silently "complete"
     expect(d.active).toBe(true);
-    expect(d.issues.some((i: any) => /table/.test(i.issue))).toBe(true);
+    expect(d.issues.some((i: any) => /table/i.test(i.issue))).toBe(true);
     expect(d.headings.some((h: any) => h.title === 'BAB 1. PENDAHULUAN' && h.page === 11)).toBe(true);
     const ev = d.rules.filter((r: any) => r.kind === 'evaluation' && /Formulir Penilaian Proposal/.test(r.text));
     expect(ev.map((r: any) => Number(/bobot (\d+)/.exec(r.text)![1])).reduce((a: number, b: number) => a + b, 0)).toBe(100);

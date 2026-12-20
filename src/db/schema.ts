@@ -434,11 +434,12 @@ export const executions = pgTable('executions', {
   agentId: text().notNull().references(() => agents.id),
   requestedBy: text().references(() => members.id),
   parentId: integer(),                              // set when delegated by another execution
+  workflowId: text(),                               // predefined division workflow, if started from one
   channel: text().notNull().default('app'),         // app | telegram | whatsapp | instagram | command
   channelRef: text(),                               // e.g. telegram chat id to reply to
   instruction: text().notNull(),
   status: text().notNull().default('QUEUED'),       // QUEUED PLANNING EXECUTING WAITING_APPROVAL WAITING_INPUT BLOCKED VERIFYING COMPLETED FAILED CANCELLED
-  plan: jsonb().$type<{ goal: string; source: 'ai' | 'playbook'; steps: { id: string; tool: string; input: any; why: string }[] } | null>(),
+  plan: jsonb().$type<{ goal: string; source: 'ai' | 'playbook' | 'workflow'; steps: { id: string; tool: string; input: any; why: string }[] } | null>(),
   cursor: integer().notNull().default(0),
   memory: jsonb().$type<Record<string, any>>().notNull().default({}),
   waitingFor: text(),
@@ -467,6 +468,8 @@ export const executionSteps = pgTable('execution_steps', {
   idempotencyKey: text().notNull().unique(),
   approvalId: integer(),
   childExecutionId: integer(),
+  attempts: integer().notNull().default(0),
+  errorClass: text(),                                // transient provider input permission validation timeout internal
   startedAt: timestamp({ withTimezone: true }),
   finishedAt: timestamp({ withTimezone: true }),
 }, (t) => [index('execution_steps_exec_idx').on(t.executionId)]);
@@ -506,6 +509,9 @@ export const knowledgeDocs = pgTable('knowledge_docs', {
   rules: jsonb().$type<{ id: string; text: string; page: number; printed: string | null; section: string; kind: string }[]>().notNull().default([]),
   issues: jsonb().$type<{ page: number | null; issue: string }[]>().notNull().default([]),
   diff: jsonb(),
+  progress: jsonb().$type<{ done: number; total: number; stage: string }>().notNull().default({ done: 0, total: 0, stage: '' }),
+  ocr: jsonb().$type<Record<string, { text: string; confidence: number; ms: number }>>().notNull().default({}),
+  lockedUntil: timestamp({ withTimezone: true }),
   uploadedBy: text(),
   createdAt: now(),
   processedAt: timestamp({ withTimezone: true }),

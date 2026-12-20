@@ -7,7 +7,7 @@ import { requireMember } from '@/lib/auth';
 import { run, type ActionState } from '@/lib/actionResult';
 import { UserError, createApproval } from '@/lib/services/core';
 import { can, canUseAgent, type Actor } from '@/lib/rbac';
-import { artCode, getArtifact, saveArtifact } from '@/lib/files';
+import { artCode, getArtifact, registerUploadedBlob, saveArtifact } from '@/lib/files';
 import * as exec from '@/lib/exec/engine';
 import * as kb from '@/lib/knowledge/service';
 import * as integ from '@/lib/channels/integrations';
@@ -26,6 +26,23 @@ export async function assignWorkAction(_: ActionState, fd: FormData): Promise<Ac
     const agentId = s(fd, 'agentId') ?? 'coordinator';
     if (!canUseAgent(actorOf(me), agentId)) throw new UserError(`You cannot assign work to the ${agentId} agent.`);
     const { execution, duplicate } = await exec.createExecution({ agentId, instruction: s(fd, 'instruction') ?? '', requestedBy: me.id, channel: 'app' });
+    id = execution.id;
+    return duplicate ? `Already running as ${exec.execCode(execution.id)}.` : `${exec.execCode(execution.id)} started.`;
+  });
+  if (r?.ok && id) redirect(`/executions/${id}`);
+  return r;
+}
+export async function startWorkflowAction(_: ActionState, fd: FormData): Promise<ActionState> {
+  let id = 0;
+  const r = await run(async () => {
+    const me = await requireMember();
+    const { workflow } = await import('@/lib/exec/workflows');
+    const w = workflow(s(fd, 'workflowId') ?? '');
+    if (!w) throw new UserError('Unknown workflow.');
+    if (w.member !== me.id && me.role !== 'ADMIN') throw new UserError(`This is ${w.member}'s workflow; only they or the team leader can start it.`);
+    if (!canUseAgent(actorOf(me), w.agentId) && me.role !== 'ADMIN') throw new UserError(`You cannot assign work to the ${w.agentId} agent.`);
+    const artifactId = fd.get('artifactId') ? Number(fd.get('artifactId')) : undefined;
+    const { execution, duplicate } = await exec.createExecution({ agentId: w.agentId, instruction: `Workflow: ${w.title}${artifactId ? ` (${artCode(artifactId)})` : ''}`, requestedBy: me.id, channel: 'app', workflowId: w.id, plan: { goal: w.title, steps: w.steps({ artifactId }) } });
     id = execution.id;
     return duplicate ? `Already running as ${exec.execCode(execution.id)}.` : `${exec.execCode(execution.id)} started.`;
   });
@@ -70,7 +87,7 @@ export async function knowledgeAdminAction(_: ActionState, fd: FormData) {
     const id = Number(fd.get('id')); const op = s(fd, 'op');
     if (op === 'activate') await kb.setActiveGuideline(actorOf(me), id);
     else if (op === 'reviewed') await kb.markReviewed(actorOf(me), id);
-    else if (op === 'reprocess') { if (me.role !== 'ADMIN') throw new UserError('Leader only.'); await kb.processKnowledgeDoc(id); }
+    else if (op === 'reprocess') { if (me.role !== 'ADMIN') throw new UserError('Leader only.'); await db.update(schema.knowledgeDocs).set({ ocr: {}, status: 'queued' }).where(eq(schema.knowledgeDocs.id, id)); await kb.processKnowledgeDoc(id, { budgetMs: 60_000 }); }
     revalidatePath(`/knowledge/${id}`); revalidatePath('/knowledge');
     return op === 'activate' ? 'This version is now the active guideline. Older versions are kept.' : op === 'reviewed' ? 'Marked as checked by a person.' : 'Re-processed.';
   });
@@ -123,7 +140,8 @@ export async function requestImportAction(_: ActionState, fd: FormData) {
 export async function onedriveAction(_: ActionState, fd: FormData) {
   return run(async () => {
     const me = await requireMember();
-    const { importWorkbook, exportArtifact } = await import('@/lib/channels/msgraph');
+    const { importWorkbook, exportArtifact, syncBack } = await import('@/lib/channels/msgraph');
+    if (s(fd, 'op') === 'sync') { const r = await syncBack(actorOf(me), Number(fd.get('artifactId'))); revalidatePath('/excel'); if (!r.ok) throw new UserError(r.message); return r.message; }
     if (s(fd, 'op') === 'import') { const a = await importWorkbook(actorOf(me), String(fd.get('itemId'))); revalidatePath('/excel'); return `Imported as ${artCode(a.id)} (a copy — not live-synced).`; }
     const url = await exportArtifact(actorOf(me), Number(fd.get('artifactId')));
     return `Uploaded to OneDrive: ${url}`;
@@ -151,6 +169,7 @@ export async function integrationOpAction(_: ActionState, fd: FormData) {
     const id = s(fd, 'id') as integ.IntegrationId; const op = s(fd, 'op');
     if (op === 'check') { if (me.role !== 'ADMIN') throw new UserError('Leader only.'); const st = await integ.checkIntegration(id); revalidatePath('/integrations'); return `${st.status.replace(/_/g, ' ')} — ${st.statusDetail}`; }
     if (op === 'disconnect') { await integ.disconnectIntegration(actorOf(me), id); revalidatePath('/integrations'); return 'Disconnected; stored credentials deleted.'; }
+    if (op === 'test') { if (me.role !== 'ADMIN') throw new UserError('Leader only.'); const m = await integ.safeTest(id, me.id); revalidatePath('/integrations'); return m; }
     if (op === 'insights') { const { fetchInsights } = await import('@/lib/channels/instagram'); const r = await fetchInsights(); revalidatePath('/integrations'); return `Followers ${r.followers}, posts ${r.media}.`; }
     throw new UserError('Unknown operation.');
   });
@@ -208,5 +227,47 @@ export async function socialMediaAction(_: ActionState, fd: FormData) {
     const { requestPublish } = await import('@/lib/channels/instagram');
     const ap = await requestPublish(actorOf(me), id);
     revalidatePath('/social'); return `Publishing needs approval #${ap.id}. After approval the app publishes through the official API and checks the result.`;
+  });
+}
+
+// ---------------- Direct (large) uploads ----------------
+export async function registerUploadAction(input: { pathname: string; fileName: string; sha256: string; size: number; purpose: string; extra: Record<string, string> }): Promise<{ ok: boolean; message: string }> {
+  const r = await run(async () => {
+    const me = await requireMember();
+    if (!can(actorOf(me), 'upload')) throw new UserError('You cannot upload files.');
+    const { artifact, bytes } = await registerUploadedBlob({ pathname: input.pathname, fileName: input.fileName, sha256: input.sha256, size: input.size, createdBy: me.id, title: input.extra.title });
+    if (input.purpose === 'excel') {
+      if (!['xlsx', 'csv', 'xls'].includes(artifact.kind)) throw new UserError(`${artCode(artifact.id)} saved, but it is not a spreadsheet.`);
+      revalidatePath('/excel');
+      return `${artCode(artifact.id)} ${artifact.fileName} uploaded and verified (SHA-256 match).`;
+    }
+    const collection = input.extra.collection ?? 'working';
+    if (collection === 'guideline' && me.role !== 'ADMIN') throw new UserError('Only the team leader can upload official guidelines.');
+    const d = await kb.addKnowledgeFile(actorOf(me), { bytes, fileName: artifact.fileName, title: input.extra.title, collection, versionLabel: input.extra.versionLabel, artifactId: artifact.id, inlineBudgetMs: 40_000 });
+    if (d.status === 'queued' || d.status === 'processing') { const { kickWorker } = await import('@/lib/agents/orchestrator'); kickWorker(); }
+    revalidatePath('/knowledge');
+    return `${kb.kbCode(d.id)} ${d.status === 'processing' || d.status === 'queued' ? `processing in the background (OCR ${d.progress.done}/${d.progress.total} pages so far)` : d.status}.`;
+  });
+  return r ?? { ok: false, message: 'Unknown error' };
+}
+export async function convertXlsAction(_: ActionState, fd: FormData) {
+  return run(async () => {
+    const me = await requireMember();
+    const a = await getArtifact(Number(fd.get('artifactId')));
+    if (a.kind !== 'xls') throw new UserError('Only legacy .xls files need converting.');
+    const { readArtifactBytes } = await import('@/lib/files');
+    const { convertXls } = await import('@/lib/excel/workbook');
+    const out = await saveArtifact(await convertXls(await readArtifactBytes(a)), { title: a.title, fileName: a.fileName.replace(/\.xls$/i, '') + '.xlsx', source: 'upload', createdBy: me.id, parentId: a.id, kind: 'xlsx', meta: { convertedFrom: a.id, note: 'Converted from .xls: values kept, formatting not carried over.' } });
+    revalidatePath('/excel');
+    return `Converted to ${artCode(out.id)} (.xlsx, values only). The original .xls is kept.`;
+  });
+}
+export async function summarizeSheetAction(_: ActionState, fd: FormData) {
+  return run(async () => {
+    const me = await requireMember();
+    const r = await TOOLS['spreadsheet.summarize'].run({ artifactId: Number(fd.get('artifactId')), sheet: s(fd, 'sheet'), groupBy: s(fd, 'groupBy') ?? '', sum: [s(fd, 'sum') ?? ''], chart: (s(fd, 'chart') as any) ?? 'column' }, { executionId: 0, agentId: me.id, requestedBy: me.id, stepKey: 'ui', idempotencyKey: `ui:${Date.now()}`, memory: {}, instruction: '' });
+    await TOOLS['spreadsheet.verify'].run({ artifactId: r.output.artifactId }, { executionId: 0, agentId: me.id, requestedBy: me.id, stepKey: 'ui', idempotencyKey: 'v', memory: {}, instruction: '' });
+    revalidatePath('/excel');
+    return r.summary;
   });
 }

@@ -13,7 +13,11 @@ import { UserError } from '@/lib/services/core';
 import type { Actor } from '@/lib/rbac';
 
 export type IntegrationId = 'telegram' | 'whatsapp' | 'instagram' | 'msgraph';
-export type IntegrationStatus = 'not_connected' | 'configuration_required' | 'connected' | 'permission_incomplete' | 'token_expired' | 'error';
+export type IntegrationStatus = 'not_connected' | 'configuration_required' | 'connected' | 'connected_unverified' | 'verified' | 'permission_incomplete' | 'token_expired' | 'rate_limited' | 'error';
+/** Usable right now (live check passed). */
+export const isUp = (status: string) => status === 'connected' || status === 'connected_unverified' || status === 'verified';
+/** "Verified" needs a real end-to-end proof (a signed webhook delivery received, or a test operation accepted by the API). */
+export const STATUS_LABEL: Record<string, string> = { not_connected: 'Not configured', configuration_required: 'Configuration required', connected: 'Connected but unverified', connected_unverified: 'Connected but unverified', verified: 'Connected and verified', permission_incomplete: 'Permission incomplete', token_expired: 'Token expired', rate_limited: 'Rate limited', error: 'Error' };
 export const GRAPH = 'https://graph.facebook.com/v21.0';
 export const IG_GRAPH = 'https://graph.instagram.com/v21.0';
 
@@ -65,7 +69,24 @@ async function store(id: IntegrationId, v: { secrets?: Record<string, string>; p
   };
   await db.insert(schema.integrations).values(values).onConflictDoUpdate({ target: schema.integrations.id, set: values });
 }
-export const setStatus = (id: IntegrationId, status: IntegrationStatus, statusDetail: string, extra: Record<string, any> = {}) => store(id, { status, statusDetail, publicConfig: extra, checked: true });
+export async function setStatus(id: IntegrationId, status: IntegrationStatus, statusDetail: string, extra: Record<string, any> = {}) {
+  let st = status;
+  if (status === 'connected') { const cur = await loadIntegration(id); st = cur.publicConfig.verifiedAt ? 'verified' : 'connected_unverified'; }
+  await store(id, { status: st, statusDetail, publicConfig: extra, checked: true });
+}
+/** Records the outcome of every real API operation, for the Integration Health Center. */
+export async function recordOp(id: IntegrationId, op: string, ok: boolean, error?: string) {
+  const cur = await loadIntegration(id);
+  const diag = { ...(cur.publicConfig.diag ?? {}) };
+  if (ok) Object.assign(diag, { lastSuccessAt: new Date().toISOString(), lastSuccessOp: op }); else Object.assign(diag, { lastErrorAt: new Date().toISOString(), lastErrorOp: op, lastError: String(error ?? '').slice(0, 400) });
+  await store(id, { publicConfig: { diag } });
+}
+/** Marks an integration verified after real proof (signed webhook received / test accepted). */
+export async function markVerified(id: IntegrationId, proof: string) {
+  const cur = await loadIntegration(id);
+  if (!cur.publicConfig.verifiedAt) await logActivity('system', null, 'integration.verified', `${id}: ${proof}`);
+  await store(id, { publicConfig: { verifiedAt: new Date().toISOString(), verifiedBy: proof }, ...(['connected', 'connected_unverified'].includes(cur.status) ? { status: 'verified' as IntegrationStatus } : {}) });
+}
 export const savePublic = (id: IntegrationId, publicConfig: Record<string, any>) => store(id, { publicConfig });
 export const saveSecrets = (id: IntegrationId, secrets: Record<string, string>) => store(id, { secrets });
 
@@ -81,6 +102,8 @@ export async function configureIntegration(actor: Actor, id: IntegrationId, valu
   const cur = await loadIntegration(id);
   if (!cur.publicConfig.webhookVerifyToken) pub.webhookVerifyToken = randomToken(18);
   if (id === 'telegram' && !cur.secrets.webhookSecret) secrets.webhookSecret = randomToken(24);
+  // New credentials invalidate earlier verification proof.
+  if (Object.keys(secrets).some((k) => k !== 'webhookSecret')) pub.verifiedAt = null;
   await store(id, { secrets, publicConfig: pub, by: actor.id });
   const after = await loadIntegration(id);
   const missing = fields.filter((f) => !f.optional && !(f.secret ? after.secrets[f.key] : after.publicConfig[f.key]));
@@ -116,7 +139,7 @@ export async function meta(url: string, init: RequestInit & { token?: string } =
   return j;
 }
 /** Meta error codes → card status. 190 = invalid/expired token; 10 / 200-299 = permission missing. */
-export function metaStatus(e: any): IntegrationStatus { const c = Number(e?.code); return c === 190 ? 'token_expired' : c === 10 || (c >= 200 && c < 300) ? 'permission_incomplete' : 'error'; }
+export function metaStatus(e: any): IntegrationStatus { const c = Number(e?.code); return c === 190 ? 'token_expired' : [4, 17, 32, 613, 80007, 130429, 131048, 131056].includes(c) ? 'rate_limited' : c === 10 || (c >= 200 && c < 300) ? 'permission_incomplete' : 'error'; }
 
 /** X-Hub-Signature-256 = "sha256=" + HMAC-SHA256(appSecret, raw body). */
 export function verifyMetaSignature(raw: string, header: string | null, appSecret: string | undefined) {
@@ -136,7 +159,8 @@ export async function checkIntegration(id: IntegrationId): Promise<Loaded> {
       await tg(c.secrets.botToken, 'setWebhook', { url: webhookUrl('telegram'), secret_token: c.secrets.webhookSecret, allowed_updates: ['message'], drop_pending_updates: false });
       const info = await tg(c.secrets.botToken, 'getWebhookInfo', {});
       if (info.url !== webhookUrl('telegram')) { await setStatus(id, 'error', `Webhook not registered (Telegram reports ${info.url || 'none'}).`); return loadIntegration(id); }
-      await setStatus(id, 'connected', `@${me.username} · webhook ${info.url}${info.last_error_message ? ` · last delivery error: ${info.last_error_message}` : ''}`, { botUsername: me.username, pending: info.pending_update_count });
+      await setStatus(id, 'connected', `@${me.username} · webhook ${info.url}${info.last_error_message ? ` · last delivery error: ${info.last_error_message}` : ''}`, { botUsername: me.username, pending: info.pending_update_count, webhook: { url: info.url, lastErrorAt: info.last_error_date ? new Date(info.last_error_date * 1000).toISOString() : null, lastError: info.last_error_message ?? null } });
+      await recordOp(id, 'getMe + setWebhook', true);
     } else if (id === 'whatsapp') {
       if (!c.publicConfig.phoneNumberId || !c.secrets.accessToken) { await setStatus(id, 'configuration_required', 'Phone number ID and access token are required.'); return loadIntegration(id); }
       const p = await meta(`${GRAPH}/${c.publicConfig.phoneNumberId}?fields=display_phone_number,verified_name,quality_rating,code_verification_status`, { token: c.secrets.accessToken });
@@ -144,6 +168,7 @@ export async function checkIntegration(id: IntegrationId): Promise<Loaded> {
       if (!c.secrets.appSecret) missing.push('app secret (needed to verify webhook signatures)');
       if (!c.publicConfig.webhookVerifiedAt) missing.push(`webhook not yet verified by Meta (callback URL ${webhookUrl('whatsapp')}, verify token shown on this page)`);
       await setStatus(id, missing.length ? 'permission_incomplete' : 'connected', `${p.verified_name} ${p.display_phone_number} · quality ${p.quality_rating ?? 'n/a'}${missing.length ? ` · still needed: ${missing.join('; ')}` : ''}`, { displayPhone: p.display_phone_number, verifiedName: p.verified_name });
+      await recordOp(id, 'read phone number', true);
     } else if (id === 'instagram') {
       if (!c.publicConfig.appId || !c.secrets.appSecret) { await setStatus(id, 'configuration_required', 'App ID and app secret are required.'); return loadIntegration(id); }
       if (!c.secrets.accessToken) { await setStatus(id, 'configuration_required', 'Press "Connect Instagram account" to sign in with the Instagram Professional account.'); return loadIntegration(id); }
@@ -156,6 +181,7 @@ export async function checkIntegration(id: IntegrationId): Promise<Loaded> {
       await tryCap('insights', `${IG_GRAPH}/${me.user_id}/insights?metric=reach&period=day&metric_type=total_value&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
       const lacking = Object.entries(caps).filter(([, v]) => !v).map(([k]) => k);
       const exp = c.publicConfig.tokenExpiresAt ? new Date(c.publicConfig.tokenExpiresAt) : null;
+      await recordOp(id, 'read account + permissions', true);
       await setStatus(id, lacking.length ? 'permission_incomplete' : 'connected', `@${me.username} (${me.account_type})${lacking.length ? ` · not granted: ${lacking.join(', ')}` : ' · publish, messages and insights available'}${exp ? ` · token valid until ${exp.toISOString().slice(0, 10)}` : ''}`, { username: me.username, igUserId: me.user_id, capabilities: caps });
     } else if (id === 'msgraph') {
       if (!c.publicConfig.clientId || !c.secrets.clientSecret) { await setStatus(id, 'configuration_required', 'Client ID and client secret are required.'); return loadIntegration(id); }
@@ -163,11 +189,13 @@ export async function checkIntegration(id: IntegrationId): Promise<Loaded> {
       const token = await graphToken();
       const me = await meta('https://graph.microsoft.com/v1.0/me?$select=displayName,userPrincipalName', { token });
       await meta('https://graph.microsoft.com/v1.0/me/drive?$select=id,driveType', { token });
+      await recordOp(id, 'read profile + drive', true);
       await setStatus(id, 'connected', `${me.displayName} (${me.userPrincipalName}) · OneDrive reachable`, { account: me.userPrincipalName });
     }
   } catch (e: any) {
-    const status: IntegrationStatus = id === 'telegram' ? (Number(e.code) === 401 ? 'token_expired' : 'error') : id === 'msgraph' ? (/invalid_grant|expired/i.test(e.message) ? 'token_expired' : 'error') : metaStatus(e);
+    const status: IntegrationStatus = id === 'telegram' ? (Number(e.code) === 401 ? 'token_expired' : Number(e.code) === 429 ? 'rate_limited' : 'error') : id === 'msgraph' ? (/invalid_grant|expired/i.test(e.message) ? 'token_expired' : /429|throttl/i.test(e.message) ? 'rate_limited' : 'error') : metaStatus(e);
     await setStatus(id, status, String(e.message ?? e).slice(0, 500));
+    await recordOp(id, 'health check', false, e.message);
   }
   return loadIntegration(id);
 }
@@ -232,4 +260,68 @@ export async function graphToken() {
   if (!j.access_token) throw new Error(`Microsoft token refresh failed: ${j.error_description ?? j.error}`);
   if (j.refresh_token && j.refresh_token !== c.secrets.refreshToken) await saveSecrets('msgraph', { refreshToken: j.refresh_token });
   return j.access_token as string;
+}
+
+// ------------------------------------------------------------------ diagnostics & safe tests
+export interface Diagnostics { endpoint: 'ok' | 'fail' | 'untested'; auth: 'ok' | 'fail' | 'untested'; permissions: { name: string; ok: boolean | null }[]; webhook: string; lastSuccess: string | null; lastError: string | null; adminAction: string; verified: string | null }
+export function diagnostics(c: Loaded): Diagnostics {
+  const d = c.publicConfig.diag ?? {};
+  const okNow = ['connected', 'connected_unverified', 'verified', 'permission_incomplete', 'rate_limited'].includes(c.status);
+  const auth = c.status === 'token_expired' ? 'fail' : okNow ? 'ok' : c.status === 'error' ? 'fail' : 'untested';
+  const perms: { name: string; ok: boolean | null }[] =
+    c.id === 'instagram' ? ['publish', 'messages', 'insights'].map((k) => ({ name: k, ok: c.publicConfig.capabilities?.[k] ?? null }))
+    : c.id === 'whatsapp' ? [{ name: 'whatsapp_business_messaging / management (token works)', ok: okNow ? true : null }, { name: 'app secret for webhook signatures', ok: !!c.secrets.appSecret }]
+    : c.id === 'msgraph' ? [{ name: 'User.Read, Files.ReadWrite, offline_access', ok: okNow ? true : null }]
+    : [{ name: 'bot token', ok: okNow ? true : c.secrets.botToken ? null : false }];
+  const webhook = c.id === 'msgraph' ? 'not used' : c.id === 'telegram' ? (c.publicConfig.webhook?.url ? `registered${c.publicConfig.webhook.lastError ? ` (Telegram reports: ${c.publicConfig.webhook.lastError})` : ''}` : 'not registered') : c.publicConfig.webhookVerifiedAt ? `verified by Meta ${String(c.publicConfig.webhookVerifiedAt).slice(0, 16)}` : 'not verified yet';
+  const adminAction =
+    c.status === 'not_connected' ? 'Enter the credentials below.'
+    : c.status === 'configuration_required' ? c.statusDetail
+    : c.status === 'token_expired' ? 'Generate a new token / reconnect the account.'
+    : c.status === 'permission_incomplete' ? c.statusDetail
+    : c.status === 'rate_limited' ? 'Wait and check again later (the provider is limiting requests).'
+    : c.status === 'error' ? 'Read the last error, fix the configuration, then press "Check now".'
+    : !c.publicConfig.verifiedAt ? (c.id === 'telegram' ? 'Link your Telegram and press "Run safe test" (or send any message to the bot).' : c.id === 'whatsapp' ? 'Send a WhatsApp message to the business number to prove signed webhooks arrive, or run the safe test.' : 'Press "Run safe test".')
+    : 'None.';
+  return { endpoint: okNow ? 'ok' : c.status === 'error' ? 'fail' : 'untested', auth, permissions: perms, webhook, lastSuccess: d.lastSuccessAt ? `${String(d.lastSuccessAt).slice(0, 16).replace('T', ' ')} · ${d.lastSuccessOp}` : null, lastError: d.lastErrorAt ? `${String(d.lastErrorAt).slice(0, 16).replace('T', ' ')} · ${d.lastErrorOp}: ${d.lastError}` : null, adminAction, verified: c.publicConfig.verifiedAt ? `${String(c.publicConfig.verifiedAt).slice(0, 16).replace('T', ' ')} · ${c.publicConfig.verifiedBy}` : null };
+}
+
+/** A harmless real operation per provider; success marks the integration verified. */
+export async function safeTest(id: IntegrationId, memberId: string): Promise<string> {
+  const c = await loadIntegration(id);
+  try {
+    if (id === 'telegram') {
+      const { linkOf } = await import('./hub');
+      const link = await linkOf(memberId, 'telegram');
+      if (!link?.externalId) { await checkIntegration(id); return 'Checked the bot and webhook. Link your own Telegram (code above) to also run a send test.'; }
+      const r = await tg(c.secrets.botToken, 'sendMessage', { chat_id: link.externalId, text: '✅ Tes koneksi PKM-PI Virtual Office berhasil (pesan uji, aman diabaikan).' });
+      await recordOp(id, 'test message', true); await markVerified(id, `test message accepted by Telegram (message_id ${r.message_id})`);
+      return `Telegram accepted the test message (message_id ${r.message_id}). Check your chat.`;
+    }
+    if (id === 'whatsapp') {
+      await checkIntegration(id);
+      const { linkOf } = await import('./hub');
+      const link = await linkOf(memberId, 'whatsapp');
+      const [conv] = link?.externalId ? await db.select().from(schema.conversations).where(eq(schema.conversations.externalThreadId, link.externalId)) : [];
+      if (!conv?.lastInboundAt || Date.now() - new Date(conv.lastInboundAt).getTime() > 24 * 3600_000) return 'Read checks done. A send test needs your linked WhatsApp number to have messaged the business number in the last 24 hours (Meta policy) — send "halo" from your phone, then run the test again.';
+      const { whatsappSend } = await import('./whatsapp');
+      const msgId = await whatsappSend(conv, '✅ Tes koneksi PKM-PI Virtual Office (pesan uji).');
+      await recordOp(id, 'test message', true); await markVerified(id, `test message accepted by WhatsApp Cloud API (${msgId})`);
+      return `WhatsApp accepted the test message (${msgId}). Delivery status will appear when Meta reports it.`;
+    }
+    if (id === 'instagram') {
+      const r = await meta(`${IG_GRAPH}/me/media?fields=id,permalink,timestamp&limit=1&access_token=${encodeURIComponent(c.secrets.accessToken)}`);
+      await recordOp(id, 'list media', true); await markVerified(id, 'read media list through the Instagram API');
+      return `Instagram API answered: ${r.data?.length ? `latest post ${r.data[0].permalink}` : 'no posts yet'}.`;
+    }
+    const token = await graphToken();
+    const r = await meta('https://graph.microsoft.com/v1.0/me/drive/root/children?$top=3&$select=name', { token });
+    await recordOp(id, 'list OneDrive root', true); await markVerified(id, 'listed OneDrive files through Microsoft Graph');
+    return `OneDrive answered: ${(r.value ?? []).map((x: any) => x.name).join(', ') || 'empty root folder'}.`;
+  } catch (e: any) {
+    await recordOp(id, 'safe test', false, e.message);
+    const st = id === 'telegram' ? (Number(e.code) === 429 ? 'rate_limited' : Number(e.code) === 401 ? 'token_expired' : 'error') : metaStatus(e);
+    await setStatus(id, st as IntegrationStatus, String(e.message).slice(0, 400));
+    throw new UserError(`Test failed: ${e.message}`);
+  }
 }

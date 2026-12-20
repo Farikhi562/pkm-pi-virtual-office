@@ -18,21 +18,39 @@ const DATE_RE = new RegExp(`\\b\\d{1,2}\\s+(${MONTHS})\\s+\\d{4}\\b`, 'i');
 const RULE_RE = /\b(wajib|harus|maksimum|maksimal|minimal|minimum|tidak (?:boleh|diperkenankan|diperbolehkan)|dilarang|TIDAK LOLOS|paling lambat|batas waktu|dibatasi|must|shall|maximum|minimum|not allowed)\b/i;
 
 // ---------------- page extraction per file type ----------------
-export async function extractPages(kind: FileKind, buf: Uint8Array): Promise<{ pages: Page[]; issues: Issue[] }> {
+export interface ImageJob { page: number; label: string; source: 'pdf-page' | 'image' | 'embedded'; bytes?: Uint8Array; pdfPage?: number }
+
+/** Text-layer pages + the list of pages/images that need OCR (scanned pages, photos, images inside documents). */
+export async function extractPages(kind: FileKind, buf: Uint8Array): Promise<{ pages: Page[]; issues: Issue[]; ocrJobs: ImageJob[] }> {
   const issues: Issue[] = [];
+  const ocrJobs: ImageJob[] = [];
   switch (kind) {
     case 'pdf': {
       const { extractText, getDocumentProxy } = await import('unpdf');
-      const pdf = await getDocumentProxy(buf);
+      const pdf = await getDocumentProxy(new Uint8Array(buf));
       const { text } = await extractText(pdf, { mergePages: false });
-      const pages = (text as string[]).map((t, i) => {
+      const pages: Page[] = [];
+      for (let i = 0; i < (text as string[]).length; i++) {
+        const t = (text as string[])[i];
         const lines = t.replace(/\r/g, '').split('\n');
         const first = lines[0]?.trim() ?? '';
         const printed = /^([0-9]{1,4}|[ivxlcdm]{1,6})$/i.test(first) ? first : null;
-        return { page: i + 1, printed, text: (printed ? lines.slice(1) : lines).join('\n').trim(), kind: 'text' as const };
-      });
-      return { pages, issues };
+        let body = (printed ? lines.slice(1) : lines).join('\n').trim();
+        let pkind: Page['kind'] = 'text';
+        // Pages that look like tables are rebuilt from text positions so columns stay separated by " | ".
+        if (/\bTabel\s+\d+\./.test(body) || /Kriteria\s+Bobot/.test(body) || /Jenis Pengeluaran/.test(body)) {
+          const laid = await layoutPdfPage(pdf, i + 1).catch(() => null);
+          if (laid && laid.split('\n').some((l) => l.includes(' | '))) { body = laid.replace(/^\s*(\d{1,4}|[ivxlcdm]{1,6})\s*\n/i, ''); pkind = 'table'; }
+        }
+        // No usable text layer → scanned/photographed page: OCR it.
+        if (body.replace(/\s/g, '').length < 40) ocrJobs.push({ page: i + 1, label: `page ${i + 1}`, source: 'pdf-page', pdfPage: i + 1 });
+        pages.push({ page: i + 1, printed, text: body, kind: pkind });
+      }
+      return { pages, issues, ocrJobs };
     }
+    case 'png': case 'jpg': case 'webp':
+      ocrJobs.push({ page: 1, label: 'image', source: 'image', bytes: buf });
+      return { pages: [{ page: 1, printed: null, text: '', kind: 'text' }], issues, ocrJobs };
     case 'docx': {
       const mammoth = await import('mammoth');
       const { value } = await mammoth.extractRawText({ buffer: Buffer.from(buf) });
@@ -42,7 +60,9 @@ export async function extractPages(kind: FileKind, buf: Uint8Array): Promise<{ p
       const tables = (xml.match(/<w:tbl>/g) ?? []).length;
       if (tables) issues.push({ page: null, issue: `${tables} table(s) were extracted as plain text; column layout may be lost — compare with the original file.` });
       issues.push({ page: null, issue: 'Word files have no fixed pages: citations use "part" numbers of about 3,000 characters.' });
-      return { pages: splitParts(value), issues };
+      const pages = splitParts(value);
+      await embeddedImages(zip, /^word\/media\//, pages.length, ocrJobs);
+      return { pages, issues, ocrJobs };
     }
     case 'pptx': {
       const JSZip = (await import('jszip')).default;
@@ -54,23 +74,55 @@ export async function extractPages(kind: FileKind, buf: Uint8Array): Promise<{ p
         const paras = xml.split('</a:p>').map((p) => [...p.matchAll(/<a:t>([^<]*)<\/a:t>/g)].map((m) => decodeXml(m[1])).join('')).filter(Boolean);
         pages.push({ page: num(f), printed: String(num(f)), text: paras.join('\n'), kind: 'text' });
       }
-      return { pages, issues };
+      await embeddedImages(zip, /^ppt\/media\//, pages.length, ocrJobs);
+      return { pages, issues, ocrJobs };
     }
-    case 'xlsx': case 'csv': {
+    case 'xlsx': case 'csv': case 'xls': {
       const { readWorkbook } = await import('@/lib/excel/workbook');
       const wb = await readWorkbook(kind, buf);
-      return { pages: wb.sheets.map((s, i) => ({ page: i + 1, printed: s.name, kind: 'table' as const, text: [s.headers.join('\t'), ...s.rows.map((r) => r.map((c) => c ?? '').join('\t'))].join('\n') })), issues };
+      if (kind === 'xls') issues.push({ page: null, issue: 'Legacy .xls read with a converter: values are kept, formatting is not. Check numbers against the original.' });
+      return { pages: wb.sheets.map((s, i) => ({ page: i + 1, printed: s.name, kind: 'table' as const, text: [s.headers.join(' | '), ...s.rows.map((r) => r.map((c) => c ?? '').join(' | '))].join('\n') })), issues, ocrJobs };
+    }
+    case 'doc': {
+      const WordExtractor = (await import('word-extractor')).default;
+      const d = await new WordExtractor().extract(Buffer.from(buf));
+      const text = [d.getBody(), d.getFootnotes?.(), d.getEndnotes?.()].filter(Boolean).join('\n\n');
+      issues.push({ page: null, issue: 'Legacy .doc read as plain text (formatting, tables and images are not preserved). Citations use "part" numbers.' });
+      if (text.replace(/\s/g, '').length < 40) issues.push({ page: null, issue: 'The .doc file contained almost no readable text.' });
+      return { pages: splitParts(text), issues, ocrJobs };
     }
     case 'txt': case 'md': case 'json':
-      return { pages: splitParts(new TextDecoder().decode(buf)), issues };
-    case 'doc': case 'xls':
-      return { pages: [], issues: [{ page: null, issue: `Legacy .${kind} files cannot be read by the free parser. Save the file as .${kind}x and upload it again.` }] };
-    case 'png': case 'jpg': case 'webp':
-      return { pages: [], issues: [{ page: null, issue: 'Image stored, but no text was extracted (no free OCR engine is available on the server). Type the important text as a note, or upload a PDF/DOCX.' }] };
+      return { pages: splitParts(new TextDecoder().decode(buf)), issues, ocrJobs };
     default:
-      return { pages: [], issues: [{ page: null, issue: `Unsupported file type ${kind}.` }] };
+      return { pages: [], issues: [{ page: null, issue: `Unsupported file type ${kind}.` }], ocrJobs };
   }
 }
+/** Images embedded in Word/PowerPoint files (diagrams, photographed documents) become extra OCR pages. */
+async function embeddedImages(zip: any, re: RegExp, after: number, jobs: ImageJob[]) {
+  const files = Object.keys(zip.files).filter((f) => re.test(f) && /\.(png|jpe?g|webp)$/i.test(f)).slice(0, 8);
+  let n = after;
+  for (const f of files) {
+    const bytes: Uint8Array = await zip.file(f).async('uint8array');
+    if (bytes.byteLength < 15_000) continue;   // logos and icons
+    jobs.push({ page: ++n, label: `embedded image ${f.split('/').pop()}`, source: 'embedded', bytes });
+  }
+}
+
+/** Rebuilds a PDF page from positioned text items: rows by y, cells separated by large x gaps. */
+async function layoutPdfPage(pdf: any, n: number) {
+  const page = await pdf.getPage(n);
+  const content = await page.getTextContent();
+  const items = (content.items as any[]).filter((it) => it.str?.trim()).map((it) => ({ s: it.str.trim(), x: it.transform[4], y: it.transform[5], w: it.width }));
+  items.sort((a, b) => b.y - a.y || a.x - b.x);
+  const rows: { y: number; cells: typeof items }[] = [];
+  for (const it of items) { const r = rows.find((row) => Math.abs(row.y - it.y) < 3); if (r) r.cells.push(it); else rows.push({ y: it.y, cells: [it] }); }
+  return rows.map((r) => {
+    const c = r.cells.sort((a, b) => a.x - b.x); let line = c[0].s;
+    for (let i = 1; i < c.length; i++) line += (c[i].x - (c[i - 1].x + c[i - 1].w) > 14 ? ' | ' : ' ') + c[i].s;
+    return line;
+  }).join('\n');
+}
+
 const num = (f: string) => Number(/(\d+)\.xml$/.exec(f)?.[1] ?? 0);
 const decodeXml = (s: string) => s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&');
 function splitParts(text: string): Page[] {
@@ -111,7 +163,7 @@ export function analyse(pages: Page[]): Omit<Ingested, 'issues' | 'blocking'> & 
     if (p.text.replace(/\s/g, '').length < 30) { issues.push({ page: p.page, issue: 'Page has little or no extractable text (it may be a scan or image) — check it manually.' }); continue; }
     if (isTocPage(p)) { chunks.push({ page: p.page, printed: p.printed, section: 'Daftar isi', kind: 'text', text: p.text.slice(0, 3000) }); continue; }
     if (/\bTabel\s+\d+\./.test(p.text) || /Kriteria\s+Bobot/.test(p.text) || /Jenis Pengeluaran/.test(p.text)) {
-      issues.push({ page: p.page, issue: 'Page contains a table that was extracted as text; columns may be merged — compare with the original before relying on exact cell values.' });
+      issues.push({ page: p.page, issue: p.kind === 'table' ? 'Table rebuilt from text positions (cells separated by " | "); merged or multi-line cells may still be split — compare with the original.' : 'Page contains a table that was extracted as text; columns may be merged — compare with the original before relying on exact cell values.' });
     }
     // Logical lines: join wrapped lines, keep list items separate.
     const lines = p.text.split('\n').map((l) => l.trim()).filter(Boolean);
@@ -137,16 +189,16 @@ export function analyse(pages: Page[]): Omit<Ingested, 'issues' | 'blocking'> & 
       }
       if (/^(\d+|[a-z])[.)]\s/.test(line) || /^[-•]\s/.test(line)) flush();
       buf += (buf ? ' ' : '') + line;
-      if (/[.:;]$/.test(line) && buf.length > 400) flush();
+      if (p.kind === 'table' || (/[.:;]$/.test(line) && buf.length > 400)) flush();
     }
     flush();
     // Chunks for search (≈900 chars, each tagged with its section).
     let cur = ''; let curSec = items[0]?.section ?? section();
     for (const it of items) {
-      if ((cur.length + it.text.length > 900 && cur) || it.section !== curSec) { if (cur) chunks.push({ page: p.page, printed: p.printed, section: curSec, kind: 'text', text: cur }); cur = ''; curSec = it.section; }
+      if ((cur.length + it.text.length > 900 && cur) || it.section !== curSec) { if (cur) chunks.push({ page: p.page, printed: p.printed, section: curSec, kind: p.kind, text: cur }); cur = ''; curSec = it.section; }
       cur += (cur ? '\n' : '') + it.text;
     }
-    if (cur) chunks.push({ page: p.page, printed: p.printed, section: curSec, kind: 'text', text: cur });
+    if (cur) chunks.push({ page: p.page, printed: p.printed, section: curSec, kind: p.kind, text: cur });
     // Rules: sentences that state an obligation, limit, prohibition or date.
     for (const it of items) {
       for (const sentence of it.text.split(/(?<=[.;])\s+(?=[A-Z0-9])/)) {
@@ -162,15 +214,16 @@ export function analyse(pages: Page[]): Omit<Ingested, 'issues' | 'blocking'> & 
       }
     }
     // Evaluation forms: "Kriteria … Bobot" tables become weighted criteria.
-    if (/Kriteria\s+Bobot/.test(p.text)) {
-      const after = p.text.split(/Kriteria\s+Bobot[^\n]*\n/)[1] ?? '';
+    const flat = p.text.replace(/[ \t]*\|[ \t]*/g, ' ');
+    if (/Kriteria\s+Bobot/.test(flat)) {
+      const after = flat.split(/Kriteria\s+Bobot[^\n]*\n/)[1] ?? '';
       let acc: string[] = [];
       for (const raw of after.split('\n')) {
-        const line = raw.trim(); if (!line) continue;
+        const line = raw.replace(/\s*\|\s*/g, ' ').trim(); if (!line) continue;
         if (/^Total\s+100/.test(line)) break;
         const m = /^(.*?)\s*(\d{1,2})$/.exec(line);
         if (m && Number(m[2]) <= 40 && (m[1] || acc.length)) {
-          const name = [...acc, m[1]].join(' ').replace(/^\d+\s+/, '').replace(/\s+/g, ' ').trim();
+          const name = [...acc, /^\d+$/.test(m[1].trim()) ? '' : m[1]].join(' ').replace(/^\d+\s+/, '').replace(/(^|\s)\d{1,2}\s+(?=[A-Z])/g, ' ').replace(/\s+/g, ' ').trim();
           if (name.length > 3) rules.push({ id: `R${++ruleN}`, text: `${(sub || mid || top).replace(/^Lampiran \d+\.\s*/, "")}: ${name} — bobot ${m[2]}`, page: p.page, printed: p.printed, section: section(), kind: 'evaluation' });
           acc = [];
         } else if (!/^\d+$/.test(line)) acc.push(line.replace(/:$/, ''));
@@ -192,13 +245,35 @@ function ruleKind(s: string, sec: string) {
   return 'requirement';
 }
 
-export async function ingest(kind: FileKind, buf: Uint8Array): Promise<Ingested> {
-  const ex = await extractPages(kind, buf);
-  const a = analyse(ex.pages);
-  const issues = [...ex.issues, ...a.issues];
-  const unreadable = !ex.pages.length || a.issues.some((i) => i.issue.startsWith('Page has little'));
-  const tables = issues.some((i) => i.issue.includes('table'));
-  return { ...a, issues, blocking: unreadable || tables };
+export type OcrMap = Record<string, { text: string; confidence: number; ms: number }>;
+export const OCR_REVIEW_BELOW = 75;
+
+/** Combines the text layer with OCR results (by page) and analyses the document. */
+export function combine(ex: { pages: Page[]; issues: Issue[]; ocrJobs: ImageJob[] }, ocr: OcrMap): Ingested {
+  const pages = [...ex.pages];
+  const issues = [...ex.issues];
+  for (const j of ex.ocrJobs) {
+    const r = ocr[String(j.page)];
+    if (!r) { issues.push({ page: j.page, issue: `OCR not done for ${j.label}.` }); continue; }
+    const text = j.source === 'embedded' ? `[Teks dari gambar: ${j.label}]\n${r.text}` : r.text;
+    const existing = pages.find((p) => p.page === j.page);
+    if (existing) existing.text = text; else pages.push({ page: j.page, printed: null, text, kind: 'text' });
+    if (!r.text.replace(/\s/g, '')) issues.push({ page: j.page, issue: `OCR found no text on ${j.label} — check the original.` });
+    else if (r.confidence < OCR_REVIEW_BELOW) issues.push({ page: j.page, issue: `Machine-read (OCR) ${j.label} with low confidence ${r.confidence}% — verify against the original before relying on it.` });
+    else issues.push({ page: j.page, issue: `Machine-read (OCR) ${j.label}, confidence ${r.confidence}%.` });
+  }
+  pages.sort((a, b) => a.page - b.page);
+  const a = analyse(pages);
+  const all = [...issues, ...a.issues.filter((i) => !(i.issue.startsWith('Page has little') && ocr[String(i.page)]?.text))];
+  const unreadable = !pages.some((p) => p.text.trim()) || all.some((i) => i.issue.startsWith('Page has little') || i.issue.startsWith('OCR found no text') || i.issue.startsWith('OCR not done'));
+  const weak = all.some((i) => /low confidence/.test(i.issue));
+  const tables = all.some((i) => i.issue.includes('table'));
+  return { ...a, issues: all, blocking: unreadable || weak || tables };
+}
+
+/** Synchronous convenience for callers that already have OCR results (tests, small files). */
+export async function ingest(kind: FileKind, buf: Uint8Array, ocr: OcrMap = {}): Promise<Ingested> {
+  return combine(await extractPages(kind, buf), ocr);
 }
 
 /** Rule-level comparison between two versions of a guideline. */

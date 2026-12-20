@@ -6,7 +6,7 @@
 import { createHmac } from 'node:crypto';
 import { eq } from 'drizzle-orm';
 import { db, schema } from '@/db';
-import { IG_GRAPH, loadIntegration, meta, savePublic, verifyMetaSignature } from './integrations';
+import { IG_GRAPH, isUp, loadIntegration, meta, savePublic, verifyMetaSignature } from './integrations';
 import { onExternalInbound, recordMessage, upsertConversation, type Conversation } from './hub';
 import { appSecret, appUrl } from '@/lib/runtime';
 import { createApproval, UserError } from '@/lib/services/core';
@@ -43,7 +43,7 @@ export async function requestPublish(actor: Actor, contentId: number) {
   const [img] = await db.select().from(schema.artifacts).where(eq(schema.artifacts.id, c.mediaArtifactId));
   if (!img || img.kind !== 'jpg') throw new UserError('The Instagram API accepts JPEG images for feed posts. Attach a .jpg file.');
   const integ = await loadIntegration('instagram');
-  if (integ.status !== 'connected' || !integ.publicConfig.capabilities?.publish) throw new UserError('Instagram is not connected with publishing permission. Check the Integrations page.');
+  if (!isUp(integ.status) || !integ.publicConfig.capabilities?.publish) throw new UserError('Instagram is not connected with publishing permission. Check the Integrations page.');
   const ap = await createApproval({ agentId: 'operations', jobId: null, requestedBy: `member:${actor.id}`, domain: 'social', actionType: 'ig_publish', summary: `Publish to Instagram @${integ.publicConfig.username}: "${c.title}" — ${c.caption.slice(0, 120)}`, payload: { contentId } });
   await db.update(schema.socialContents).set({ status: 'review' }).where(eq(schema.socialContents.id, contentId));
   await logActivity('member', actor.id, 'social.publish_request', `#${contentId} → approval #${ap.id}`);

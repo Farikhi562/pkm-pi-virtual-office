@@ -1,3 +1,4 @@
+import { markVerified } from '@/lib/channels/integrations';
 import { after } from 'next/server';
 import { handleInstagramPayload, instagramSignatureOk, instagramVerify } from '@/lib/channels/instagram';
 
@@ -10,6 +11,7 @@ export async function GET(req: Request) {
 export async function POST(req: Request) {
   const raw = await req.text();
   if (!(await instagramSignatureOk(raw, req.headers.get('x-hub-signature-256')))) return new Response('Invalid signature', { status: 401 });
+  after(() => markVerified('instagram', 'signed webhook event received from Meta').catch(() => {}));
   const body = JSON.parse(raw);
   after(() => handleInstagramPayload(body).catch((e) => console.error('[instagram]', e)));
   return new Response('ok');

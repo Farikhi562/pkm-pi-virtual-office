@@ -52,3 +52,39 @@ export async function markdownToDocx(md: string, title: string): Promise<Uint8Ar
   });
   return new Uint8Array(await Packer.toBuffer(doc));
 }
+
+/** Markdown → PDF (A4, Times, 12 pt, margins 4-3-3-3 cm like the docx). Headings, bullets, tables as text rows, page numbers. */
+export async function markdownToPdf(md: string, title: string): Promise<Uint8Array> {
+  const { PDFDocument, StandardFonts, rgb } = await import('pdf-lib');
+  const doc = await PDFDocument.create();
+  doc.setTitle(title); doc.setCreator('PKM-PI Virtual Office'); doc.setProducer('pdf-lib');
+  const [reg, bold] = await Promise.all([doc.embedFont(StandardFonts.TimesRoman), doc.embedFont(StandardFonts.TimesRomanBold)]);
+  const W = 595.28, H = 841.89, cm = 28.35, L = 4 * cm, R = 3 * cm, T = 3 * cm, B = 3 * cm, maxW = W - L - R;
+  // Standard fonts only encode WinAnsi: map common Unicode punctuation, drop the rest.
+  const clean = (t: string) => t.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/[–—]/g, '-').replace(/…/g, '...').replace(/[•●▪]/g, '-').replace(/[✓✔]/g, 'v').replace(/[✗✘]/g, 'x').replace(/\*\*|__|`/g, '').replace(/[^\x09\x0A\x0D\x20-\x7E\xA0-\xFF]/g, '');
+  let page = doc.addPage([W, H]); let y = H - T;
+  const newPage = () => { page = doc.addPage([W, H]); y = H - T; };
+  const write = (text: string, opt: { size?: number; font?: typeof reg; indent?: number; gap?: number } = {}) => {
+    const size = opt.size ?? 12, font = opt.font ?? reg, x = L + (opt.indent ?? 0), lh = size * 1.5;
+    const words = clean(text).split(/\s+/).filter(Boolean); let line = '';
+    const flush = () => { if (y - lh < B) newPage(); page.drawText(line, { x, y: y - size, size, font, color: rgb(0, 0, 0) }); y -= lh; line = ''; };
+    for (const w of words) { const t = line ? `${line} ${w}` : w; if (font.widthOfTextAtSize(t, size) > maxW - (opt.indent ?? 0) && line) { flush(); line = w; } else line = t; }
+    if (line) flush();
+    y -= opt.gap ?? 4;
+  };
+  for (const raw of md.split('\n')) {
+    const l = raw.trimEnd();
+    if (!l.trim()) { y -= 6; continue; }
+    const h = /^(#{1,3})\s+(.+)$/.exec(l);
+    if (h) { y -= 6; if (y < B + 60) newPage(); write(h[2], { size: h[1].length === 1 ? 14 : 12, font: bold, gap: 6 }); continue; }
+    if (/^\s*\|?\s*:?-{3,}/.test(l)) continue;
+    if (/^\s*\|.*\|\s*$/.test(l)) { write(l.trim().replace(/^\||\|$/g, '').split('|').map((c) => c.trim()).join('   |   '), { size: 10.5, indent: 6, gap: 1 }); continue; }
+    const li = /^\s*([-*]|\d+\.)\s+(.+)$/.exec(l);
+    if (li) { write(`${/\d/.test(li[1]) ? li[1] : '-'} ${li[2]}`, { indent: 14, gap: 2 }); continue; }
+    if (/^---+$/.test(l.trim())) { y -= 6; continue; }
+    write(l);
+  }
+  const pages = doc.getPages();
+  pages.forEach((p, i) => p.drawText(String(i + 1), { x: W - R, y: B / 2, size: 10, font: reg }));
+  return doc.save();
+}

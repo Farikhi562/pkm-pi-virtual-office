@@ -17,8 +17,9 @@ import { CATEGORY_LABEL, runChecks, summarizeBudget, summarizeTransactions } fro
 import { artCode, getArtifact, readArtifactBytes, saveArtifact } from '@/lib/files';
 import { activeGuideline, getKnowledge, guidelineSection, kbCode, searchKnowledge, validCites, type Hit } from '@/lib/knowledge/service';
 import { diffRules, type Rule } from '@/lib/knowledge/extract';
-import { analyzeSheet, buildWorkbook, readWorkbook, toNumber, verifyWorkbook, type SheetSpec } from '@/lib/excel/workbook';
-import { markdownToDocx } from './docx';
+import { analyzeSheet, applyEdits, buildWorkbookEx, pivot, readWorkbook, toNumber, verifyWorkbook, type SheetSpec } from '@/lib/excel/workbook';
+import { addCharts, unsafeToEdit } from '@/lib/excel/charts';
+import { markdownToDocx, markdownToPdf } from './docx';
 
 export interface ToolCtx {
   executionId: number; agentId: string; requestedBy: string | null; stepKey: string; idempotencyKey: string;
@@ -40,12 +41,12 @@ const short = (s: string, n = 400) => (s.length > n ? s.slice(0, n - 1) + '…' 
 const fromSteps = (keys: string[] | undefined, mem: Record<string, any>) => (keys ?? []).filter((k) => mem[k] !== undefined);
 
 async function latestSpreadsheet(): Promise<number | null> {
-  const [a] = await db.select().from(schema.artifacts).where(and(inArray(schema.artifacts.kind, ['xlsx', 'csv']), inArray(schema.artifacts.source, ['upload', 'telegram', 'onedrive', 'whatsapp']))).orderBy(desc(schema.artifacts.id)).limit(1);
+  const [a] = await db.select().from(schema.artifacts).where(and(inArray(schema.artifacts.kind, ['xlsx', 'csv', 'xls']), inArray(schema.artifacts.source, ['upload', 'telegram', 'onedrive', 'whatsapp']))).orderBy(desc(schema.artifacts.id)).limit(1);
   return a?.id ?? null;
 }
 async function sheetFrom(artifactId: number) {
   const a = await getArtifact(artifactId);
-  if (a.kind !== 'xlsx' && a.kind !== 'csv') throw new Error(`${artCode(a.id)} is a ${a.kind} file, not a spreadsheet.${a.kind === 'xls' ? ' Save it as .xlsx and upload again.' : ''}`);
+  if (a.kind !== 'xlsx' && a.kind !== 'csv' && a.kind !== 'xls') throw new Error(`${artCode(a.id)} is a ${a.kind} file, not a spreadsheet.`);
   return { a, wb: await readWorkbook(a.kind, await readArtifactBytes(a)) };
 }
 
@@ -259,16 +260,16 @@ const spreadsheetAnalyze: ToolDef<{ artifactId?: number }> = {
     return { output: { artifactId: a.id, file: a.fileName, analyses }, summary: `${artCode(a.id)}: ${analyses.map((x) => `${x.sheet} ${x.rows} rows, ${x.warnings.length} warning(s)`).join('; ')}` };
   },
 };
-const spreadsheetCreate: ToolDef<{ template: 'budget' | 'evidence_tracking' | 'task_tracker' | 'analysis' | 'table'; title: string; fromStep?: string; sheets?: { name: string; columns: string[]; rows: (string | number | null)[][] }[] }> = {
+const spreadsheetCreate: ToolDef<{ template: 'budget' | 'evidence_tracking' | 'task_tracker' | 'analysis' | 'table' | 'partner_tracker' | 'tech_backlog'; title: string; fromStep?: string; sheets?: { name: string; columns: string[]; rows: (string | number | null)[][] }[] }> = {
   name: 'spreadsheet.create', agents: 'all',
-  description: 'Create a real .xlsx file. Templates: "budget" (RAB, Realisasi, Perbandingan, Ringkasan, Bukti from the finance records, with formulas); "evidence_tracking" (proposal sections × guideline requirement × evidence status); "task_tracker"; "analysis" (summary of a spreadsheet.analyze step given in fromStep); "table" (sheets you provide).',
+  description: 'Create a real .xlsx file. Templates: "budget" (RAB, Realisasi, Perbandingan, Ringkasan, Bukti from the finance records, with formulas); "evidence_tracking" (proposal sections × guideline requirement × evidence status); "task_tracker"; "partner_tracker" (partners, interactions, follow-ups); "tech_backlog" (technical issues, tests, deployments); "analysis" (summary of a spreadsheet.analyze step given in fromStep); "table" (sheets you provide).',
   example: { template: 'evidence_tracking', title: 'Pelacakan bukti proposal' },
-  schema: z.object({ template: z.enum(['budget', 'evidence_tracking', 'task_tracker', 'analysis', 'table']), title: z.string().min(3).max(120), fromStep: z.string().optional(), sheets: z.array(z.object({ name: z.string().max(31), columns: z.array(z.string()).max(30), rows: z.array(z.array(z.union([z.string(), z.number(), z.null()]))).max(2000) })).max(8).optional() }),
+  schema: z.object({ template: z.enum(['budget', 'evidence_tracking', 'task_tracker', 'analysis', 'table', 'partner_tracker', 'tech_backlog']), title: z.string().min(3).max(120), fromStep: z.string().optional(), sheets: z.array(z.object({ name: z.string().max(31), columns: z.array(z.string()).max(30), rows: z.array(z.array(z.union([z.string(), z.number(), z.null()]))).max(2000) })).max(8).optional() }),
   run: async (i, ctx) => {
     const specs = await buildTemplate(i, ctx);
-    const bytes = await buildWorkbook(specs, { title: i.title, creator: `PKM-PI Virtual Office · ${ctx.agentId}` });
-    const a = await saveArtifact(bytes, { title: i.title, fileName: `${slug(i.title)}.xlsx`, source: 'generated', agentId: ctx.agentId, executionId: ctx.executionId, kind: 'xlsx', meta: { template: i.template, sheets: specs.map((s) => s.name) } });
-    return { output: { artifactId: a.id, code: artCode(a.id), sheets: specs.map((s) => s.name), rows: specs.map((s) => s.rows.length) }, summary: `Created ${artCode(a.id)} ${a.fileName} (${specs.map((s) => `${s.name}: ${s.rows.length} rows`).join(', ')})`, artifacts: [a.id] };
+    const built = await buildWorkbookEx(specs, { title: i.title, creator: `PKM-PI Virtual Office · ${ctx.agentId}` });
+    const a = await saveArtifact(built.bytes, { title: i.title, fileName: `${slug(i.title)}.xlsx`, source: 'generated', agentId: ctx.agentId, executionId: ctx.executionId, kind: 'xlsx', meta: { template: i.template, sheets: specs.map((s) => s.name), charts: built.charts.map((c) => ({ ...c, categories: [], series: c.series.map((x) => ({ ...x, values: [] })) })), chartCount: built.charts.length, names: built.names, history: [{ at: new Date().toISOString(), action: 'created', by: ctx.agentId }] } });
+    return { output: { artifactId: a.id, code: artCode(a.id), sheets: specs.map((s) => s.name), rows: specs.map((s) => s.rows.length), charts: built.charts.map((c) => `${c.sheet}: ${c.title} (${c.type})`) }, summary: `Created ${artCode(a.id)} ${a.fileName} (${specs.map((s) => `${s.name}: ${s.rows.length} rows`).join(', ')}; ${built.charts.length} native chart(s))`, artifacts: [a.id] };
   },
 };
 const spreadsheetVerify: ToolDef<{ artifactId?: number; fromStep?: string }> = {
@@ -279,11 +280,71 @@ const spreadsheetVerify: ToolDef<{ artifactId?: number; fromStep?: string }> = {
     const id = i.artifactId ?? ctx.memory[i.fromStep ?? '']?.artifactId;
     if (!id) throw new Error('No workbook to verify (give artifactId or fromStep).');
     const a = await getArtifact(Number(id));
-    const v = await verifyWorkbook(await readArtifactBytes(a), { sheets: (a.meta as any)?.sheets });
+    const v = await verifyWorkbook(await readArtifactBytes(a), { sheets: (a.meta as any)?.sheets, charts: (a.meta as any)?.chartCount });
     await db.update(schema.artifacts).set({ verified: v.ok, verification: v as any }).where(eq(schema.artifacts.id, a.id));
-    return { output: v, summary: v.ok ? `${artCode(a.id)} verified: ${v.checked}/${v.formulas} formulas recomputed, all match${v.unsupported ? ` (${v.unsupported} not evaluable)` : ''}` : `${artCode(a.id)} FAILED verification: ${v.mismatches.length} mismatch(es) ${v.notes.join(' ')}` };
+    return { output: v, summary: v.ok ? `${artCode(a.id)} verified: ${v.checked}/${v.formulas} formulas recomputed, all match${v.unsupported ? ` (${v.unsupported} not evaluable)` : ''}; ${v.charts.length} chart(s) resolve to data` : `${artCode(a.id)} FAILED verification: ${v.mismatches.length} formula mismatch(es); ${v.charts.filter((c) => !c.ok).map((c) => `${c.title}: ${c.problem}`).join('; ')} ${v.notes.join(' ')}` };
   },
 };
+const spreadsheetSummarize: ToolDef<{ artifactId?: number; sheet?: string; groupBy: string; sum: string[]; title?: string; chart?: 'column' | 'bar' | 'pie' | 'line' | 'area' }> = {
+  name: 'spreadsheet.summarize', agents: 'all',
+  description: 'Pivot-style summary of an uploaded spreadsheet: group rows by one column (e.g. "Kategori") and total numeric columns (e.g. ["Jumlah"]). Creates a new .xlsx with the summary table and a native chart. Deterministic.',
+  example: { groupBy: 'Kategori', sum: ['Jumlah'], chart: 'column' },
+  schema: z.object({ artifactId: z.number().int().optional(), sheet: z.string().optional(), groupBy: z.string().min(1), sum: z.array(z.string()).min(1).max(5), title: z.string().max(120).optional(), chart: z.enum(['column', 'bar', 'pie', 'line', 'area']).optional() }),
+  run: async (i, ctx) => {
+    const id = i.artifactId ?? await latestSpreadsheet();
+    if (!id) return { output: null, summary: 'No spreadsheet uploaded.', waitingInput: 'Upload the spreadsheet to summarise first.' };
+    const { a, wb } = await sheetFrom(id);
+    const sh = wb.sheets.find((x) => x.name === i.sheet) ?? wb.sheets[0];
+    const find = (h: string) => sh.headers.findIndex((x) => x.toLowerCase().trim() === h.toLowerCase().trim()) >= 0 ? sh.headers.findIndex((x) => x.toLowerCase().trim() === h.toLowerCase().trim()) : sh.headers.findIndex((x) => x.toLowerCase().includes(h.toLowerCase()));
+    const g = find(i.groupBy); const sums = i.sum.map(find);
+    if (g < 0 || sums.some((x) => x < 0)) throw new Error(`Columns not found in "${sh.name}". Available: ${sh.headers.join(', ')}`);
+    const groups = pivot(sh, g, sums);
+    const first = 4, last = first + groups.length - 1;
+    const spec: SheetSpec = { name: 'Ringkasan', title: i.title ?? `Ringkasan ${sh.headers[g]} — ${a.fileName}`, note: `Sumber: ${artCode(a.id)} sheet "${sh.name}" (${sh.rowCount} baris). Dihitung oleh aplikasi.`,
+      columns: [{ header: sh.headers[g], width: 28 }, { header: 'Jumlah baris', type: 'number' }, ...sums.map((c) => ({ header: `Total ${sh.headers[c]}`, type: 'number' as const, width: 18 })), { header: '% dari total', type: 'percent' }],
+      rows: groups.map((x, k) => [x.key, x.count, ...x.sums.map((v) => Math.round(v * 100) / 100), { f: `IFERROR(C${first + k}/SUM($C$${first}:$C$${last}),0)`, result: x.sums[0] / Math.max(1e-9, groups.reduce((t, y) => t + y.sums[0], 0)) }]),
+      totals: { label: 'TOTAL', sumCols: [1, ...sums.map((_, j) => 2 + j)] }, charts: [{ type: i.chart ?? 'column', title: `Total ${sh.headers[sums[0]]} per ${sh.headers[g]}`, catCol: 0, valCols: [2] }] };
+    const built = await buildWorkbookEx([spec], { title: spec.title });
+    const out = await saveArtifact(built.bytes, { title: spec.title!, fileName: `${slug(spec.title!)}.xlsx`, source: 'generated', agentId: ctx.agentId, executionId: ctx.executionId || null, kind: 'xlsx', meta: { template: 'pivot', source: a.id, sheets: ['Ringkasan'], chartCount: built.charts.length } });
+    return { output: { artifactId: out.id, code: artCode(out.id), groups: groups.slice(0, 50) }, summary: `Summarised ${artCode(a.id)} by "${sh.headers[g]}" → ${groups.length} group(s) in ${artCode(out.id)} with a ${i.chart ?? 'column'} chart`, artifacts: [out.id] };
+  },
+};
+const spreadsheetUpdate: ToolDef<{ artifactId: number; edits: { sheet: string; cell: string; value?: string | number | null; formula?: string }[]; reason: string }> = {
+  name: 'spreadsheet.update', agents: 'all',
+  description: 'Write cell values or formulas into a workbook. The original is never changed: a new version is saved with the edit history. Refused for files with charts/pivot tables/macros made by other software (they would be lost).',
+  example: { artifactId: 12, edits: [{ sheet: 'RAB', cell: 'F5', value: 55000 }], reason: 'Harga satuan diperbarui sesuai nota' },
+  schema: z.object({ artifactId: z.number().int(), edits: z.array(z.object({ sheet: z.string(), cell: z.string(), value: z.union([z.string(), z.number(), z.null()]).optional(), formula: z.string().max(300).optional() })).min(1).max(200), reason: z.string().min(3).max(300) }),
+  run: async (i, ctx) => {
+    const a = await getArtifact(i.artifactId);
+    if (a.kind !== 'xlsx') throw new Error(`${artCode(a.id)} is not an .xlsx file${a.kind === 'xls' || a.kind === 'csv' ? ' (convert it to .xlsx first)' : ''}.`);
+    const src = await readArtifactBytes(a);
+    const meta: any = a.meta ?? {};
+    const ours = Array.isArray(meta.charts) && meta.charts.length > 0;
+    const risky = await unsafeToEdit(src);
+    if (risky.length && !(ours && risky.every((r) => r === 'charts'))) throw new Error(`${artCode(a.id)} contains ${risky.join(', ')} created by other software; editing here would drop them. Edit it in Excel, or ask for a new workbook instead.`);
+    // Our own charts are re-attached after the edit (exceljs does not keep charts).
+    const { bytes: edited, applied } = await applyEdits(src, i.edits);
+    let bytes = edited;
+    if (ours) {
+      const wbData = await readWorkbook('xlsx', edited);
+      const specs = meta.charts.map((c: any) => ({ ...c, categories: refValues(wbData, c.catRef).map(String), series: c.series.map((x: any) => ({ ...x, values: refValues(wbData, x.ref).map((v) => toNumber(v as any) ?? 0) })) }));
+      bytes = await addCharts(edited, specs);
+    }
+    const history = [...(meta.history ?? []), { at: new Date().toISOString(), action: 'edit', by: ctx.agentId, reason: i.reason, fromVersion: a.version, changes: applied }];
+    const out = await saveArtifact(bytes, { title: a.title, fileName: a.fileName, source: 'generated', agentId: ctx.agentId, executionId: ctx.executionId || null, parentId: a.id, kind: 'xlsx', meta: { ...meta, history } });
+    return { output: { artifactId: out.id, code: artCode(out.id), version: out.version, applied }, summary: `Saved ${artCode(out.id)} (v${out.version} of ${a.fileName}) with ${applied.length} change(s); original ${artCode(a.id)} unchanged`, artifacts: [out.id] };
+  },
+};
+function refValues(wb: Awaited<ReturnType<typeof readWorkbook>>, ref: string) {
+  const m = /^'?(.+?)'?!\$?([A-Z]+)\$?(\d+):\$?([A-Z]+)\$?(\d+)$/.exec(ref);
+  if (!m) return [];
+  const sh = wb.sheets.find((s) => s.name === m[1].replace(/''/g, "'")); if (!sh) return [];
+  const col = m[2].split('').reduce((n, ch) => n * 26 + ch.charCodeAt(0) - 64, 0) - 1;
+  const out: any[] = [];
+  for (let r = Number(m[3]); r <= Number(m[5]); r++) out.push(sh.rows[r - sh.headerRow - 1]?.[col] ?? null);
+  return out;
+}
+
 const spreadsheetImportPreview: ToolDef<{ artifactId?: number; sheet?: string }> = {
   name: 'spreadsheet.import_preview', agents: ['finance', 'coordinator'],
   description: 'Map a spreadsheet of transactions to the finance ledger (date, description, amount, category) and validate it: missing values, duplicates with existing records. Nothing is written.',
@@ -345,10 +406,10 @@ const documentWrite: ToolDef<{ title: string; brief: string; use?: string[] }> =
     return { output: { title: i.title, markdown: text, provider: res.provider, model: res.model, citations: { used: check.used, invalid } }, summary: `Drafted "${i.title}" (${text.split(/\s+/).length} words, ${check.used.length} guideline citation(s)${invalid.length ? `, ${invalid.length} INVALID citation(s) flagged` : ''}) with ${res.provider}/${res.model}` };
   },
 };
-const documentCreate: ToolDef<{ fromStep: string; format?: 'docx' | 'md'; title?: string }> = {
+const documentCreate: ToolDef<{ fromStep: string; format?: 'docx' | 'md' | 'pdf'; title?: string }> = {
   name: 'document.create', agents: 'all',
-  description: 'Turn the text of a document.write step into a downloadable Word (.docx) or Markdown file in the project workspace.',
-  example: { fromStep: 's5', format: 'docx' }, schema: z.object({ fromStep: z.string(), format: z.enum(['docx', 'md']).optional(), title: z.string().max(150).optional() }),
+  description: 'Turn the text of a document.write step into a downloadable Word (.docx), PDF or Markdown file in the project workspace.',
+  example: { fromStep: 's5', format: 'docx' }, schema: z.object({ fromStep: z.string(), format: z.enum(['docx', 'md', 'pdf']).optional(), title: z.string().max(150).optional() }),
   run: async (i, ctx) => {
     const src = ctx.memory[i.fromStep];
     if (!src?.markdown) throw new Error(`Step ${i.fromStep} has no document text.`);
@@ -356,8 +417,9 @@ const documentCreate: ToolDef<{ fromStep: string; format?: 'docx' | 'md'; title?
     const footer = `\n\n---\nDibuat oleh agen ${ctx.agentId} (EXEC-${ctx.executionId}) pada ${todayISO()} dengan ${src.provider}/${src.model}. Status: draf — perlu ditinjau anggota tim.${src.citations?.invalid?.length ? ` Rujukan tidak valid yang harus diabaikan: ${src.citations.invalid.join(', ')}.` : ''}`;
     const md = `# ${title}\n\n${src.markdown.replace(/^#\s+.*\n/, '')}${footer}`;
     const fmt = i.format ?? 'docx';
-    const bytes = fmt === 'docx' ? await markdownToDocx(md, title) : new TextEncoder().encode(md);
-    const a = await saveArtifact(bytes, { title, fileName: `${slug(title)}.${fmt}`, source: 'generated', agentId: ctx.agentId, executionId: ctx.executionId, kind: fmt, meta: { fromStep: i.fromStep, invalidCitations: src.citations?.invalid ?? [] } });
+    const bytes = fmt === 'docx' ? await markdownToDocx(md, title) : fmt === 'pdf' ? await markdownToPdf(md, title) : new TextEncoder().encode(md);
+    const headings = [...md.matchAll(/^#{1,3}\s+(.+)$/gm)].map((m) => m[1].replace(/[*_`]/g, '').trim()).slice(0, 40);
+    const a = await saveArtifact(bytes, { title, fileName: `${slug(title)}.${fmt}`, source: 'generated', agentId: ctx.agentId, executionId: ctx.executionId, kind: fmt, meta: { fromStep: i.fromStep, invalidCitations: src.citations?.invalid ?? [], requiredHeadings: headings, words: md.split(/\s+/).length } });
     return { output: { artifactId: a.id, code: artCode(a.id), format: fmt }, summary: `Saved ${artCode(a.id)} ${a.fileName}`, artifacts: [a.id] };
   },
 };
@@ -369,16 +431,87 @@ const documentVerify: ToolDef<{ artifactId?: number; fromStep?: string }> = {
     const id = i.artifactId ?? ctx.memory[i.fromStep ?? '']?.artifactId;
     if (!id) throw new Error('No document to verify.');
     const a = await getArtifact(Number(id)); const bytes = await readArtifactBytes(a);
-    let text = '';
-    if (a.kind === 'docx') { const mammoth = await import('mammoth'); text = (await mammoth.extractRawText({ buffer: Buffer.from(bytes) })).value; }
-    else text = new TextDecoder().decode(bytes);
+    let text = ''; let headingsFound: string[] = []; let pages: number | undefined; const problems: string[] = [];
+    try {
+      if (a.kind === 'docx') {
+        const mammoth = await import('mammoth');
+        text = (await mammoth.extractRawText({ buffer: Buffer.from(bytes) })).value;
+        const html = (await mammoth.convertToHtml({ buffer: Buffer.from(bytes) })).value;
+        headingsFound = [...html.matchAll(/<h[1-6][^>]*>(.*?)<\/h[1-6]>/g)].map((m) => m[1].replace(/<[^>]+>/g, '').replace(/&amp;/g, '&').trim());
+      } else if (a.kind === 'pdf') {
+        const { PDFDocument } = await import('pdf-lib');
+        pages = (await PDFDocument.load(bytes)).getPageCount();
+        const { extractText, getDocumentProxy } = await import('unpdf');
+        const r = await extractText(await getDocumentProxy(new Uint8Array(bytes)), { mergePages: true });
+        text = Array.isArray(r.text) ? r.text.join('\n') : r.text;
+        if (!pages) problems.push('PDF has no pages');
+      } else { text = new TextDecoder().decode(bytes); headingsFound = [...text.matchAll(/^#{1,3}\s+(.+)$/gm)].map((m) => m[1].replace(/[*_`]/g, '').trim()); }
+    } catch (e: any) { problems.push(`file does not open: ${e.message}`); }
     const words = text.split(/\s+/).filter(Boolean).length;
     const invalid: string[] = (a.meta as any)?.invalidCitations ?? [];
-    const problems = [...(words < 80 ? [`only ${words} words`] : []), ...(invalid.length ? [`${invalid.length} invalid citation(s): ${invalid.join(', ')}`] : [])];
+    const required: string[] = (a.meta as any)?.requiredHeadings ?? [];
+    const norm = (x: string) => x.toLowerCase().replace(/\s+/g, ' ').trim();
+    const hay = a.kind === 'pdf' ? norm(text) : '';
+    const missingHeadings = required.filter((h) => a.kind === 'pdf' ? !hay.includes(norm(h).slice(0, 40)) : !headingsFound.some((f) => norm(f) === norm(h)));
+    if (words < 80) problems.push(`only ${words} words`);
+    if (missingHeadings.length) problems.push(`missing heading(s): ${missingHeadings.slice(0, 5).join(' | ')}`);
+    if (invalid.length) problems.push(`${invalid.length} invalid citation(s): ${invalid.join(', ')}`);
     const ok = problems.length === 0;
-    const v = { ok, words, problems };
+    const v = { ok, words, pages, headings: { required: required.length, found: required.length - missingHeadings.length }, problems };
     await db.update(schema.artifacts).set({ verified: ok, verification: v }).where(eq(schema.artifacts.id, a.id));
-    return { output: v, summary: ok ? `${artCode(a.id)} verified (${words} words, opens correctly)` : `${artCode(a.id)} has problems: ${problems.join('; ')}` };
+    return { output: v, summary: ok ? `${artCode(a.id)} verified (${words} words${pages ? `, ${pages} page(s)` : ''}, ${required.length} heading(s) present, opens correctly)` : `${artCode(a.id)} has problems: ${problems.join('; ')}` };
+  },
+};
+
+// ---------------------------------------------------------------- division records (read-only, deterministic)
+const opsRead: ToolDef<{ days?: number }> = {
+  name: 'ops.read', agents: ['operations', 'coordinator'],
+  description: 'Read Operations records: partners (status, next follow-up), partner interactions, meetings and operational activities in the last N days and upcoming, social content pipeline.',
+  example: { days: 14 }, schema: z.object({ days: z.number().int().min(1).max(120).optional() }),
+  run: async (i) => {
+    const days = i.days ?? 14; const today = todayISO(); const from = new Date(Date.now() - days * 864e5).toISOString().slice(0, 10);
+    const [ps, ints, mts, acts, soc] = await Promise.all([db.select().from(schema.partners), db.select().from(schema.partnerInteractions), db.select().from(schema.meetings), db.select().from(schema.opsActivities), db.select().from(schema.socialContents)]);
+    const name = (id: number) => ps.find((p) => p.id === id)?.name ?? `#${id}`;
+    const out = {
+      period: { from, to: today },
+      partners: ps.map((p) => ({ id: p.id, name: p.name, status: p.status, nextFollowUp: p.nextFollowUp, overdue: !!p.nextFollowUp && p.nextFollowUp < today, notes: p.notes.slice(0, 200) })),
+      interactions: ints.filter((x) => x.date >= from && !x.isDraft).map((x) => ({ date: x.date, partner: name(x.partnerId), channel: x.channel, summary: x.summary.slice(0, 400) })),
+      meetings: mts.filter((m) => m.startAt.toISOString().slice(0, 10) >= from).map((m) => ({ title: m.title, date: m.startAt.toISOString().slice(0, 16).replace('T', ' '), topic: m.topic, notes: m.notes.slice(0, 600), members: m.memberIds })),
+      activities: acts.filter((a) => a.date >= from || a.status === 'planned').map((a) => ({ title: a.title, date: a.date, status: a.status, by: a.responsibleMemberId })),
+      social: soc.filter((x) => x.status !== 'published').map((x) => ({ title: x.title, platform: x.platform, status: x.status, scheduledAt: x.scheduledAt })),
+    };
+    const overdue = out.partners.filter((p) => p.overdue).length;
+    return { output: out, summary: `${ps.length} partner(s) (${overdue} follow-up overdue), ${out.interactions.length} interaction(s) and ${out.meetings.length} meeting(s) in ${days} days, ${out.activities.length} activit(ies), ${out.social.length} unpublished content item(s)` };
+  },
+};
+const opsFollowups: ToolDef<{ withinDays?: number }> = {
+  name: 'ops.followup_tasks', agents: ['operations', 'coordinator'],
+  description: 'Create follow-up tasks (Operations division) for partners whose follow-up date is overdue or due within N days. Idempotent: an existing open follow-up task for the same partner is not duplicated.',
+  example: { withinDays: 7 }, schema: z.object({ withinDays: z.number().int().min(0).max(60).optional() }),
+  run: async (i, ctx) => {
+    const lim = new Date(Date.now() + (i.withinDays ?? 7) * 864e5).toISOString().slice(0, 10);
+    const ps = (await db.select().from(schema.partners)).filter((p) => p.nextFollowUp && p.nextFollowUp <= lim && !['declined'].includes(p.status));
+    const open = await db.select().from(schema.tasks);
+    const made: string[] = []; const kept: string[] = [];
+    for (const p of ps) {
+      const key = `[followup:partner:${p.id}:${p.nextFollowUp}]`;
+      const ex = open.find((t) => t.description.includes(key) && t.status !== 'done');
+      if (ex) { kept.push(`TASK-${String(ex.id).padStart(3, '0')}`); continue; }
+      const t = await createTask({ agent: ctx.agentId }, { title: `Tindak lanjut mitra: ${p.name}`, division: 'OPERATIONS', ownerMemberId: 'chantika', dueDate: p.nextFollowUp!, priority: p.nextFollowUp! < todayISO() ? 'high' : 'medium', description: `${key} Status mitra: ${p.status}. ${p.notes.slice(0, 300)}` } as any);
+      made.push(`TASK-${String(t.id).padStart(3, '0')}`);
+    }
+    return { output: { created: made, existing: kept, partners: ps.map((p) => p.name) }, summary: ps.length ? `${made.length} follow-up task(s) created${kept.length ? `, ${kept.length} already existed` : ''}` : 'No partner follow-ups due' };
+  },
+};
+const techRead: ToolDef<Record<string, never>> = {
+  name: 'tech.read', agents: ['technical', 'coordinator'],
+  description: 'Read Technical records: issues/requirements by status, type and priority (with test results) and deployment history.',
+  example: {}, schema: z.object({}).strict(),
+  run: async () => {
+    const [iss, dep] = await Promise.all([db.select().from(schema.techIssues), db.select().from(schema.techDeployments)]);
+    const by = (k: 'status' | 'type' | 'priority') => Object.fromEntries([...new Set(iss.map((x) => x[k]))].map((v) => [v, iss.filter((x) => x[k] === v).length]));
+    const out = { counts: { status: by('status'), type: by('type'), priority: by('priority') }, issues: iss.map((x) => ({ code: `TI-${x.id}`, title: x.title, type: x.type, priority: x.priority, status: x.status, assignee: x.assigneeMemberId, tested: x.testResult ? x.testResult.slice(0, 300) : null, description: x.description.slice(0, 400) })), untestedDone: iss.filter((x) => x.status === 'done' && !x.testResult).map((x) => `TI-${x.id}`), deployments: dep.sort((a, b) => b.date.localeCompare(a.date)).slice(0, 15).map((d) => ({ date: d.date, version: d.version, environment: d.environment, notes: d.notes.slice(0, 300) })) };
+    return { output: out, summary: `${iss.length} technical issue(s) (${out.counts.status.open ?? 0} open, ${out.counts.type.bug ?? 0} bug), ${out.untestedDone.length} done without test result, ${dep.length} deployment(s)` };
   },
 };
 
@@ -453,8 +586,8 @@ const conversationDraft: ToolDef<{ conversationId: number }> = {
 export const TOOLS: Record<string, ToolDef> = Object.fromEntries([
   channelSend, socialDraft, conversationDraft,
   knowledgeSearch, knowledgeRetrieve, knowledgeRules, knowledgeCompare, proposalRead, proposalReview, evidenceCoverage, evidenceList, taskList, taskCreate,
-  projectReport, financeSummary, spreadsheetList, spreadsheetRead, spreadsheetAnalyze, spreadsheetCreate, spreadsheetVerify, spreadsheetImportPreview, spreadsheetImportCommit,
-  documentWrite, documentCreate, documentVerify, agentDelegate, notifyMember, researchSearch,
+  projectReport, financeSummary, spreadsheetList, spreadsheetRead, spreadsheetAnalyze, spreadsheetCreate, spreadsheetVerify, spreadsheetSummarize, spreadsheetUpdate, spreadsheetImportPreview, spreadsheetImportCommit,
+  documentWrite, documentCreate, documentVerify, agentDelegate, notifyMember, researchSearch, opsRead, opsFollowups, techRead,
 ].map((t) => [t.name, t as ToolDef]));
 
 export function registerTool(t: ToolDef) { TOOLS[t.name] = t; }
@@ -501,6 +634,32 @@ function normDate(v: any): string | null {
 
 async function buildTemplate(i: { template: string; title: string; fromStep?: string; sheets?: { name: string; columns: string[]; rows: any[][] }[] }, ctx: ToolCtx): Promise<SheetSpec[]> {
   const stamp = `Dibuat oleh agen ${ctx.agentId} · EXEC-${ctx.executionId} · ${todayISO()} — angka dihitung oleh aplikasi, bukan AI.`;
+  if (i.template === 'partner_tracker') {
+    const [ps, ints] = await Promise.all([db.select().from(schema.partners), db.select().from(schema.partnerInteractions)]);
+    if (!ps.length) throw new Error('There are no partners in the Operations module yet.');
+    const last = (id: number) => ints.filter((x) => x.partnerId === id && !x.isDraft).sort((a, b) => b.date.localeCompare(a.date))[0];
+    const today = todayISO();
+    const mitra: SheetSpec = { name: 'Mitra', title: `${i.title} — Mitra`, note: stamp, columns: [{ header: 'Mitra', width: 28 }, { header: 'Pemilik', width: 20 }, { header: 'Kontak', width: 18 }, { header: 'Status', width: 16 }, { header: 'Interaksi terakhir', width: 14 }, { header: 'Ringkasan terakhir', width: 46 }, { header: 'Tindak lanjut', width: 14 }, { header: 'Keterangan', width: 16 }],
+      rows: ps.map((p) => { const l = last(p.id); return [p.name, p.ownerName, p.contact, p.status, l?.date ?? '', l?.summary.slice(0, 300) ?? '', p.nextFollowUp ?? '', p.nextFollowUp ? (p.nextFollowUp < today ? 'TERLAMBAT' : 'terjadwal') : 'belum dijadwalkan']; }), validation: { col: 3, list: ['prospect', 'contacted', 'meeting_scheduled', 'agreed', 'declined'] } };
+    const riwayat: SheetSpec = { name: 'Riwayat', title: 'Riwayat interaksi', note: stamp, columns: [{ header: 'Tanggal', width: 12 }, { header: 'Mitra', width: 28 }, { header: 'Kanal', width: 14 }, { header: 'Ringkasan', width: 70 }],
+      rows: ints.filter((x) => !x.isDraft).sort((a, b) => b.date.localeCompare(a.date)).map((x) => [x.date, ps.find((p) => p.id === x.partnerId)?.name ?? '', x.channel, x.summary.slice(0, 500)]) };
+    const sts = ['prospect', 'contacted', 'meeting_scheduled', 'agreed', 'declined'];
+    const ring: SheetSpec = { name: 'Ringkasan', title: 'Mitra per status', note: stamp, columns: [{ header: 'Status', width: 20 }, { header: 'Jumlah', type: 'number' }],
+      rows: sts.map((x, k) => [x, { f: `COUNTIF(Mitra!$D$4:$D$${3 + ps.length},A${4 + k})`, result: ps.filter((p) => p.status === x).length }]), totals: { label: 'TOTAL', sumCols: [1] }, charts: [{ type: 'bar', title: 'Mitra per status', catCol: 0, valCols: [1] }] };
+    return [mitra, riwayat, ring];
+  }
+  if (i.template === 'tech_backlog') {
+    const [iss, dep] = await Promise.all([db.select().from(schema.techIssues), db.select().from(schema.techDeployments)]);
+    if (!iss.length && !dep.length) throw new Error('There are no technical issues or deployments recorded yet.');
+    const order: Record<string, number> = { high: 0, medium: 1, low: 2 };
+    const backlog: SheetSpec = { name: 'Backlog', title: `${i.title} — Backlog teknis`, note: stamp, columns: [{ header: 'ID', width: 8 }, { header: 'Judul', width: 40 }, { header: 'Tipe', width: 10 }, { header: 'Prioritas', width: 10 }, { header: 'Status', width: 12 }, { header: 'PJ', width: 12 }, { header: 'Hasil uji', width: 40 }],
+      rows: [...iss].sort((a, b) => (order[a.priority] ?? 3) - (order[b.priority] ?? 3) || a.id - b.id).map((x) => [`TI-${x.id}`, x.title, x.type, x.priority, x.status, x.assigneeMemberId ?? '', x.testResult]), validation: { col: 4, list: ['open', 'in_progress', 'testing', 'done'] } };
+    const sts = ['open', 'in_progress', 'testing', 'done'];
+    const ring: SheetSpec = { name: 'Ringkasan', title: 'Isu per status', note: stamp, columns: [{ header: 'Status', width: 16 }, { header: 'Jumlah', type: 'number' }, { header: 'Bug', type: 'number' }],
+      rows: sts.map((x, k) => [x, { f: `COUNTIF(Backlog!$E$4:$E$${3 + iss.length},A${4 + k})`, result: iss.filter((t) => t.status === x).length }, { f: `COUNTIFS(Backlog!$E$4:$E$${3 + iss.length},A${4 + k},Backlog!$C$4:$C$${3 + iss.length},"bug")`, result: iss.filter((t) => t.status === x && t.type === 'bug').length }]), totals: { label: 'TOTAL', sumCols: [1, 2] }, charts: iss.length ? [{ type: 'column', title: 'Isu teknis per status', catCol: 0, valCols: [1, 2] }] : [] };
+    const rilis: SheetSpec = { name: 'Rilis', title: 'Riwayat deployment', note: stamp, columns: [{ header: 'Tanggal', width: 12 }, { header: 'Versi', width: 12 }, { header: 'Lingkungan', width: 14 }, { header: 'Catatan', width: 60 }], rows: dep.map((d) => [d.date, d.version, d.environment, d.notes]) };
+    return [backlog, ring, rilis];
+  }
   if (i.template === 'table') {
     if (!i.sheets?.length) throw new Error('template "table" needs sheets.');
     return i.sheets.map((s) => ({ name: s.name, title: i.title, note: stamp, columns: s.columns.map((c) => ({ header: c })), rows: s.rows }));
@@ -510,10 +669,11 @@ async function buildTemplate(i: { template: string; title: string; fromStep?: st
     if (!items.length && !txns.length) throw new Error('There are no RAB items or transactions in the Finance module yet — nothing to put in a budget workbook.');
     const first = 4; // title + note + header rows
     const rab: SheetSpec = { name: 'RAB', title: `${i.title} — Rencana Anggaran Biaya`, note: stamp, columns: [{ header: 'No', width: 6 }, { header: 'Kategori', width: 22 }, { header: 'Uraian', width: 40 }, { header: 'Volume', type: 'number' }, { header: 'Satuan' }, { header: 'Harga satuan', type: 'currency', width: 16 }, { header: 'Total', type: 'currency', width: 16 }, { header: 'Sumber dana', width: 16 }],
-      rows: items.map((it, k) => [k + 1, CATEGORY_LABEL[it.category] ?? it.category, it.name, it.qty, it.unit, it.unitPrice, { f: `D${first + k}*F${first + k}`, result: it.qty * it.unitPrice }, it.source]), totals: { label: 'TOTAL', sumCols: [6] }, dataBarCol: 6 };
+      rows: items.map((it, k) => [k + 1, CATEGORY_LABEL[it.category] ?? it.category, it.name, it.qty, it.unit, it.unitPrice, { f: `D${first + k}*F${first + k}`, result: it.qty * it.unitPrice }, it.source]), totals: { label: 'TOTAL', sumCols: [6] }, dataBarCol: 6, names: [{ name: 'RAB_Total', col: 6 }] };
     const exp = txns.filter((t) => t.kind === 'expense');
     const real: SheetSpec = { name: 'Realisasi', title: 'Realisasi pengeluaran', note: stamp, columns: [{ header: 'Tanggal', width: 12 }, { header: 'Kategori', width: 22 }, { header: 'Uraian', width: 40 }, { header: 'Jumlah', type: 'currency', width: 16 }, { header: 'Sumber dana', width: 14 }, { header: 'Bukti', width: 10 }],
-      rows: exp.map((t) => [t.date, CATEGORY_LABEL[t.category] ?? t.category, t.description, t.amount, t.source, t.evidencePath ? 'ada' : 'BELUM ADA']), totals: { label: 'TOTAL', sumCols: [3] }, validation: { col: 1, list: Object.values(CATEGORY_LABEL) } };
+      rows: exp.map((t) => [t.date, CATEGORY_LABEL[t.category] ?? t.category, t.description, t.amount, t.source, t.evidencePath ? 'ada' : 'BELUM ADA']), totals: { label: 'TOTAL', sumCols: [3] }, validation: { col: 1, list: Object.values(CATEGORY_LABEL) }, names: [{ name: 'Realisasi_Jumlah', col: 3 }],
+      charts: exp.length >= 2 ? [{ type: 'line', title: 'Pengeluaran per transaksi', catCol: 0, valCols: [3] }] : [] };
     const rabLast = first + items.length - 1, realLast = first + exp.length - 1;
     const cats = Object.keys(CATEGORY_LABEL);
     const plan = (c: string) => items.filter((x) => x.category === c).reduce((a, x) => a + x.qty * x.unitPrice, 0);
@@ -521,7 +681,8 @@ async function buildTemplate(i: { template: string; title: string; fromStep?: st
     const cmp: SheetSpec = { name: 'Perbandingan', title: 'Perbandingan anggaran vs realisasi', note: stamp, columns: [{ header: 'Kategori', width: 26 }, { header: 'Anggaran', type: 'currency', width: 16 }, { header: 'Realisasi', type: 'currency', width: 16 }, { header: 'Sisa', type: 'currency', width: 16 }, { header: '% terpakai', type: 'percent' }],
       rows: cats.map((c, k) => { const r = first + k; const L = CATEGORY_LABEL[c]; const p = plan(c), d = done(c);
         return [L, { f: items.length ? `SUMIF(RAB!B${first}:B${rabLast},A${r},RAB!G${first}:G${rabLast})` : '0', result: p }, { f: exp.length ? `SUMIF(Realisasi!B${first}:B${realLast},A${r},Realisasi!D${first}:D${realLast})` : '0', result: d }, { f: `B${r}-C${r}`, result: p - d }, { f: `IFERROR(C${r}/B${r},0)`, result: p ? d / p : 0 }]; }),
-      totals: { label: 'TOTAL', sumCols: [1, 2, 3] }, highlight: { col: 4, above: 1 } };
+      totals: { label: 'TOTAL', sumCols: [1, 2, 3] }, highlight: { col: 4, above: 1 },
+      charts: [{ type: 'column', title: 'Anggaran vs realisasi per kategori', catCol: 0, valCols: [1, 2] }, { type: 'pie', title: 'Komposisi RAB per kategori', catCol: 0, valCols: [1] }] };
     const b = summarizeBudget(items); const checks = runChecks(items, cfg);
     const sum: SheetSpec = { name: 'Ringkasan', title: 'Ringkasan keuangan & cek aturan', note: `${stamp} Batas aturan berasal dari konfigurasi anggaran aplikasi (Finance → aturan).`, columns: [{ header: 'Pemeriksaan', width: 44 }, { header: 'Nilai', width: 16 }, { header: 'Batas', width: 16 }, { header: 'Status', width: 12 }, { header: 'Catatan', width: 50 }],
       rows: [['Total RAB', b.total, '', '', ''], ['Total realisasi', exp.reduce((a, x) => a + x.amount, 0), '', '', ''], ...checks.map((c) => [c.label, c.unit === 'pct' ? c.actual / 100 : c.actual, c.unit === 'pct' ? c.limit / 100 : c.limit, c.ok ? 'OK' : 'MELANGGAR', c.message])] };
@@ -536,12 +697,18 @@ async function buildTemplate(i: { template: string; title: string; fromStep?: st
     const rows = cov.map((s: any) => [s.code, s.title, s.status, s.state === 'supported' ? 'Didukung' : s.state === 'pending' ? 'Belum diverifikasi' : 'TIDAK ADA BUKTI', s.evidence.map((e: any) => `${evCode(e.id)} ${e.title} (${e.status})`).join('; '), (s.expected ?? []).join(', '), req(s.code), s.ownerMemberId ?? '', '']);
     return [{ name: 'Pelacakan Bukti', title: i.title, note: `${stamp}${doc ? ` Panduan aktif: ${kbCode(doc.id)} ${doc.title}.` : ' Belum ada panduan aktif.'}`, columns: [{ header: 'Kode', width: 8 }, { header: 'Bagian proposal', width: 34 }, { header: 'Status tulisan', width: 14 }, { header: 'Status bukti', width: 18 }, { header: 'Bukti terhubung', width: 46 }, { header: 'Jenis bukti yang diharapkan', width: 30 }, { header: 'Persyaratan panduan (kutipan)', width: 60 }, { header: 'Penanggung jawab', width: 16 }, { header: 'Catatan tim', width: 30 }], rows, validation: { col: 3, list: ['Didukung', 'Belum diverifikasi', 'TIDAK ADA BUKTI'] } },
       { name: 'Ringkasan', title: 'Ringkasan cakupan bukti', note: stamp, columns: [{ header: 'Status', width: 24 }, { header: 'Jumlah bagian', type: 'number' }],
-        rows: [['Didukung', rows.filter((r) => r[3] === 'Didukung').length], ['Belum diverifikasi', rows.filter((r) => r[3] === 'Belum diverifikasi').length], ['TIDAK ADA BUKTI', rows.filter((r) => r[3] === 'TIDAK ADA BUKTI').length]], totals: { label: 'TOTAL', sumCols: [1] } }];
+        rows: [['Didukung', rows.filter((r) => r[3] === 'Didukung').length], ['Belum diverifikasi', rows.filter((r) => r[3] === 'Belum diverifikasi').length], ['TIDAK ADA BUKTI', rows.filter((r) => r[3] === 'TIDAK ADA BUKTI').length]], totals: { label: 'TOTAL', sumCols: [1] },
+        charts: [{ type: 'pie', title: 'Cakupan bukti bagian proposal', catCol: 0, valCols: [1] }] }];
   }
   if (i.template === 'task_tracker') {
     const tasks = await db.select().from(schema.tasks).orderBy(schema.tasks.dueDate);
+    const STS = ['pending', 'in_progress', 'blocked', 'review', 'done'];
+    const divs = [...new Set(tasks.map((t) => t.division))];
     return [{ name: 'Tugas', title: i.title, note: stamp, columns: [{ header: 'Kode', width: 10 }, { header: 'Judul', width: 44 }, { header: 'PJ', width: 12 }, { header: 'Divisi', width: 12 }, { header: 'Prioritas' }, { header: 'Status', width: 12 }, { header: 'Tenggat', width: 12 }, { header: 'Hambatan', width: 30 }],
-      rows: tasks.map((t) => [taskCode(t.id), t.title, t.ownerMemberId ?? '', t.division, t.priority, t.status, t.dueDate ?? '', t.blocker ?? '']), validation: { col: 5, list: ['pending', 'in_progress', 'blocked', 'review', 'done'] } }];
+      rows: tasks.map((t) => [taskCode(t.id), t.title, t.ownerMemberId ?? '', t.division, t.priority, t.status, t.dueDate ?? '', t.blocker ?? '']), validation: { col: 5, list: STS } },
+      { name: 'Ringkasan', title: 'Ringkasan tugas per divisi', note: stamp, columns: [{ header: 'Divisi', width: 16 }, ...STS.map((x) => ({ header: x, type: 'number' as const }))],
+        rows: divs.map((d, k) => [d, ...STS.map((x) => ({ f: `COUNTIFS(Tugas!$D$4:$D$${3 + tasks.length},$A${4 + k},Tugas!$F$4:$F$${3 + tasks.length},"${x}")`, result: tasks.filter((t) => t.division === d && t.status === x).length }))]),
+        totals: { label: 'TOTAL', sumCols: [1, 2, 3, 4, 5] }, charts: divs.length ? [{ type: 'bar', title: 'Status tugas per divisi', catCol: 0, valCols: [1, 2, 3, 4, 5] }] : [] }];
   }
   // analysis
   const src = ctx.memory[i.fromStep ?? ''];
@@ -549,7 +716,8 @@ async function buildTemplate(i: { template: string; title: string; fromStep?: st
   const specs: SheetSpec[] = [];
   for (const an of src.analyses as ReturnType<typeof analyzeSheet>[]) {
     specs.push({ name: `Analisis ${an.sheet}`.slice(0, 31), title: `${i.title} — ${an.sheet}`, note: `${stamp} Sumber: ${artCode(src.artifactId)} ${src.file}.`, columns: [{ header: 'Kolom', width: 28 }, { header: 'Tipe' }, { header: 'Terisi', type: 'number' }, { header: 'Kosong', type: 'number' }, { header: 'Jumlah', type: 'number', width: 16 }, { header: 'Min', type: 'number' }, { header: 'Maks', type: 'number' }, { header: 'Rata-rata', type: 'number' }, { header: 'Nilai tak biasa (baris)', width: 30 }],
-      rows: an.columns.map((c) => [c.header, c.type, c.filled, c.missing, c.sum ?? null, c.min ?? null, c.max ?? null, c.mean ?? null, (c.outliers ?? []).map((o) => `${o.row}: ${o.value}`).join(', ')]), highlight: { col: 3, above: 0 } });
+      rows: an.columns.map((c) => [c.header, c.type, c.filled, c.missing, c.sum ?? null, c.min ?? null, c.max ?? null, c.mean ?? null, (c.outliers ?? []).map((o) => `${o.row}: ${o.value}`).join(', ')]), highlight: { col: 3, above: 0 },
+      charts: [{ type: 'column', title: 'Nilai terisi vs kosong per kolom', catCol: 0, valCols: [2, 3] }] });
     specs.push({ name: `Catatan ${an.sheet}`.slice(0, 31), title: 'Peringatan & duplikat', note: stamp, columns: [{ header: 'Jenis', width: 16 }, { header: 'Detail', width: 80 }], rows: [...an.warnings.map((w) => ['Peringatan', w]), ...an.duplicateRows.map((d) => ['Duplikat', `Baris ${d.row} sama dengan baris ${d.duplicateOf}`])] });
   }
   return specs;

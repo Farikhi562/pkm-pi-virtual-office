@@ -212,7 +212,7 @@ export async function processQueue() {
   }
   if (!w.running.size && !(w as any).execBusy) {
     (w as any).execBusy = true;
-    import('@/lib/exec/engine').then(async (m) => { await m.execHousekeeping(); await m.drainExecutions(60_000); }).catch((e) => console.error('[exec]', e)).finally(() => { (w as any).execBusy = false; });
+    Promise.all([import('@/lib/exec/engine'), import('@/lib/knowledge/service')]).then(async ([m, k]) => { await k.drainKnowledge(90_000); await m.execHousekeeping(); await m.drainExecutions(60_000); }).catch((e) => console.error('[exec]', e)).finally(() => { (w as any).execBusy = false; });
   }
   // Every minute: if a provider became available, re-queue saved requests (max 5 automatic attempts).
   if (Date.now() - w.lastProviderCheck > 60_000) {
@@ -239,7 +239,8 @@ export async function drainQueue(budgetMs = 240_000) {
     if (!next) break;
     await runJob(next.id);
   }
-  // Autonomous executions (3.0) share the same request-scoped time budget.
+  // Documents waiting for OCR/processing, then autonomous executions, share the same request-scoped time budget.
+  { const { drainKnowledge } = await import('@/lib/knowledge/service'); const l = budgetMs - (Date.now() - t0); if (l > 40_000) await drainKnowledge(Math.min(l, 150_000)).catch((e) => console.error('[kb] drain', e)); }
   const left = budgetMs - (Date.now() - t0);
   if (left > 30_000) { const { drainExecutions } = await import('@/lib/exec/engine'); await drainExecutions(left); }
 }
@@ -275,7 +276,8 @@ export async function housekeeping() {
   const queued = await db.select({ id: schema.agentJobs.id }).from(schema.agentJobs).where(eq(schema.agentJobs.status, 'QUEUED')).limit(1);
   const { execHousekeeping } = await import('@/lib/exec/engine');
   const ex = await execHousekeeping();
-  return { queued: queued.length > 0 || ex.runnable };
+  const { knowledgePending } = await import('@/lib/knowledge/service');
+  return { queued: queued.length > 0 || ex.runnable || (await knowledgePending()) };
 }
 
 async function scheduleDrain() {

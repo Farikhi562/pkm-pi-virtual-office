@@ -6,7 +6,7 @@
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { eq } from 'drizzle-orm';
+import { eq, sql } from 'drizzle-orm';
 import { db, schema } from '@/db';
 import { UserError } from './services/core';
 import { logActivity } from './audit';
@@ -27,6 +27,10 @@ const blobEnabled = () => !!process.env.BLOB_READ_WRITE_TOKEN;
 const dir = () => path.resolve(process.env.UPLOAD_DIR ?? './storage/uploads');
 export const filesEnabled = () => blobEnabled() || !process.env.VERCEL;
 export const maxUploadBytes = () => Number(process.env.MAX_UPLOAD_MB ?? 4) * 1024 * 1024;
+/** Direct-to-storage uploads (browser → private Blob). The hosting limit for request bodies does not apply; this cap does. */
+export const largeUploadBytes = () => Number(process.env.MAX_LARGE_UPLOAD_MB ?? 50) * 1024 * 1024;
+export const largeUploadsEnabled = () => blobEnabled();
+export const LARGE_EXT = ['pdf', 'docx', 'doc', 'xlsx', 'xls', 'csv', 'txt', 'md', 'pptx', 'png', 'jpg', 'webp', 'zip'] as const;
 
 /** Detects the real file type from its bytes (and, for plain text, its extension). */
 export function detectKind(buf: Uint8Array, name = ''): FileKind | null {
@@ -74,6 +78,10 @@ export async function saveArtifact(buf: Uint8Array, meta: {
   if (buf.byteLength > max) throw new UserError(`File is larger than ${Math.round(max / 1024 / 1024)} MB.`);
   const kind = meta.kind ?? detectKind(buf, meta.fileName);
   if (!kind) throw new UserError('Unsupported file type. Accepted: PDF, DOCX, DOC, XLSX, XLS, CSV, TXT, PPTX, PNG/JPG/WEBP, ZIP.');
+  // Retried execution steps reuse the file they already saved instead of creating a duplicate.
+  const { nextIdemKey } = await import('@/lib/exec/idem');
+  const idem = meta.executionId ? nextIdemKey() : null;
+  if (idem) { const [prev] = await db.select().from(schema.artifacts).where(sql`${schema.artifacts.meta}->>'idem' = ${idem}`); if (prev) return prev; meta = { ...meta, meta: { ...(meta.meta ?? {}), idem } }; }
   const storedName = `${randomUUID()}.${kind}`;
   await putBytes(storedName, buf, MIME[kind]);
   let version = 1;
@@ -105,3 +113,32 @@ export async function getArtifact(id: number) {
   return a;
 }
 export const artCode = (id: number) => `ART-${String(id).padStart(3, '0')}`;
+
+/**
+ * Registers a file that the browser uploaded directly to private Blob storage: re-reads it, checks size, SHA-256 integrity
+ * and real file type (content must match the extension family). Invalid files are deleted from storage.
+ */
+export async function registerUploadedBlob(input: { pathname: string; fileName: string; sha256: string; size: number; createdBy: string; title?: string }) {
+  const m = /^files\/([0-9a-f-]{36}\.([a-z0-9]{2,5}))$/.exec(input.pathname);
+  if (!m) throw new UserError('Invalid upload reference.');
+  const storedName = m[1]; const ext = m[2];
+  const [dup] = await db.select().from(schema.artifacts).where(eq(schema.artifacts.storedName, storedName));
+  if (dup) return { artifact: dup, bytes: await readArtifactBytes(dup) };   // retried registration
+  const { del } = await import('@vercel/blob');
+  const reject = async (msg: string) => { await del(input.pathname).catch(() => {}); throw new UserError(msg); };
+  const bytes = await readArtifactBytes({ storedName });
+  if (bytes.byteLength !== input.size) await reject('Upload incomplete (size mismatch). Please retry.');
+  if (bytes.byteLength > largeUploadBytes()) await reject('File is larger than the allowed limit.');
+  const { createHash } = await import('node:crypto');
+  const digest = createHash('sha256').update(bytes).digest('hex');
+  if (digest !== input.sha256.toLowerCase()) await reject('Integrity check failed (checksum mismatch). Please retry.');
+  const kind = detectKind(bytes, input.fileName);
+  const family = (k: string) => (k === 'jpeg' ? 'jpg' : k);
+  if (!kind || family(kind) !== family(ext)) await reject(`The file content does not match its extension (.${ext}).`);
+  const [row] = await db.insert(schema.artifacts).values({
+    title: (input.title || input.fileName).slice(0, 200), kind: kind!, source: 'upload', fileName: input.fileName.replace(/[\\/:*?"<>|]+/g, '_').slice(0, 200), storedName,
+    mimeType: MIME[kind!], size: bytes.byteLength, createdBy: input.createdBy, meta: { sha256: digest, uploadedDirect: true },
+  }).returning();
+  await logActivity('member', input.createdBy, 'file.upload', `${artCode(row.id)} ${row.fileName} (${kind}, ${Math.round(bytes.byteLength / 1024)} kB, direct upload, sha256 ${digest.slice(0, 12)}…)`);
+  return { artifact: row, bytes };
+}

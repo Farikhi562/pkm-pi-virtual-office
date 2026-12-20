@@ -1,11 +1,11 @@
-import { and, desc, eq, inArray, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import { db, schema } from '@/db';
 import { UserError } from '@/lib/services/core';
 import { logActivity, notify } from '@/lib/audit';
 import { publish } from '@/lib/events';
 import type { Actor } from '@/lib/rbac';
 import { detectKind, getArtifact, readArtifactBytes, saveArtifact, type FileKind } from '@/lib/files';
-import { diffRules, ingest, toSearchQuery, type Rule } from './extract';
+import { combine, diffRules, extractPages, toSearchQuery, type OcrMap, type Rule } from './extract';
 
 export type KnowledgeDoc = typeof schema.knowledgeDocs.$inferSelect;
 export const COLLECTIONS = { guideline: 'Official guideline', internal: 'University / internal guide', working: 'Team working document' } as const;
@@ -13,7 +13,9 @@ export const kbCode = (id: number) => `KB-${id}`;
 const isLeader = (a: Actor) => a.role === 'ADMIN';
 
 /** Upload → store original → extract → index. ZIP archives are expanded into one document per supported file. */
-export async function addKnowledgeFile(actor: Actor | { system: string }, input: { bytes: Uint8Array; fileName: string; title?: string; collection?: string; versionLabel?: string; source?: 'upload' | 'telegram' }) {
+const ZIP_MAX_ENTRIES = 50, ZIP_MAX_TOTAL = 150 * 1024 * 1024, ZIP_MAX_RATIO = 120;
+
+export async function addKnowledgeFile(actor: Actor | { system: string }, input: { bytes: Uint8Array; fileName: string; title?: string; collection?: string; versionLabel?: string; source?: 'upload' | 'telegram'; artifactId?: number; inlineBudgetMs?: number }) {
   const by = 'system' in actor ? actor.system : actor.id;
   const kind = detectKind(input.bytes, input.fileName);
   if (!kind) throw new UserError('Unsupported file type. Accepted: PDF, DOCX, DOC, XLSX, XLS, CSV, TXT, PPTX, images, ZIP.');
@@ -21,6 +23,12 @@ export async function addKnowledgeFile(actor: Actor | { system: string }, input:
   if (kind === 'zip') {
     const JSZip = (await import('jszip')).default;
     const zip = await JSZip.loadAsync(input.bytes);
+    // ZIP-bomb protection: limit entries, total uncompressed size and compression ratio before inflating anything.
+    const entries = Object.values(zip.files).filter((f) => !f.dir);
+    const sizes = entries.map((f: any) => Number(f._data?.uncompressedSize ?? 0));
+    const total = sizes.reduce((a, b) => a + b, 0);
+    if (entries.length > ZIP_MAX_ENTRIES) throw new UserError(`ZIP has ${entries.length} files (limit ${ZIP_MAX_ENTRIES}).`);
+    if (total > ZIP_MAX_TOTAL || total / Math.max(1, input.bytes.byteLength) > ZIP_MAX_RATIO) throw new UserError('ZIP expands to an unsafe size; it was rejected.');
     const out: KnowledgeDoc[] = []; const skipped: string[] = [];
     for (const f of Object.values(zip.files)) {
       if (f.dir || f.name.startsWith('__MACOSX') || out.length >= 20) continue;
@@ -32,46 +40,85 @@ export async function addKnowledgeFile(actor: Actor | { system: string }, input:
     if (!out.length) throw new UserError(`The ZIP contained no supported files${skipped.length ? ` (skipped: ${skipped.slice(0, 5).join(', ')})` : ''}.`);
     return out[0];
   }
-  const art = await saveArtifact(input.bytes, { title: input.title || input.fileName, fileName: input.fileName, source: input.source ?? 'upload', createdBy: 'system' in actor ? null : actor.id, kind });
+  const art = input.artifactId ? await getArtifact(input.artifactId) : await saveArtifact(input.bytes, { title: input.title || input.fileName, fileName: input.fileName, source: input.source ?? 'upload', createdBy: 'system' in actor ? null : actor.id, kind });
   const [doc] = await db.insert(schema.knowledgeDocs).values({
     title: (input.title || input.fileName.replace(/\.[^.]+$/, '')).slice(0, 200), collection, versionLabel: (input.versionLabel ?? '').slice(0, 60),
-    artifactId: art.id, status: 'processing', uploadedBy: by,
+    artifactId: art.id, status: 'queued', uploadedBy: by,
   }).returning();
   await logActivity('system' in actor ? 'system' : 'member', by, 'knowledge.upload', `${kbCode(doc.id)} ${doc.title}`);
-  return processKnowledgeDoc(doc.id, input.bytes, kind);
+  // Small/digital files finish inline; scanned documents continue in the background queue (page-level checkpoints).
+  return processKnowledgeDoc(doc.id, { bytes: input.bytes, kind, budgetMs: input.inlineBudgetMs ?? 60_000 });
 }
 
-export async function processKnowledgeDoc(docId: number, bytes?: Uint8Array, kind?: FileKind) {
-  const [doc] = await db.select().from(schema.knowledgeDocs).where(eq(schema.knowledgeDocs.id, docId));
-  if (!doc) throw new UserError(`${kbCode(docId)} not found.`);
-  const art = await getArtifact(doc.artifactId);
-  const buf = bytes ?? await readArtifactBytes(art);
+const LEASE_MS = 5 * 60_000;
+
+/** Processes a document within a time budget. OCR results are saved page by page, so a long scan resumes where it stopped. */
+export async function processKnowledgeDoc(docId: number, opts: { bytes?: Uint8Array; kind?: FileKind; budgetMs?: number } = {}) {
+  const deadline = Date.now() + (opts.budgetMs ?? 230_000);
+  const [claimed] = await db.update(schema.knowledgeDocs).set({ lockedUntil: new Date(Date.now() + LEASE_MS), status: 'processing' })
+    .where(and(eq(schema.knowledgeDocs.id, docId), or(isNull(schema.knowledgeDocs.lockedUntil), lt(schema.knowledgeDocs.lockedUntil, new Date())))).returning();
+  if (!claimed) return getKnowledge(docId);   // another invocation is working on it
+  const doc = claimed;
   try {
-    const r = await ingest((kind ?? art.kind) as FileKind, buf);
+    const art = await getArtifact(doc.artifactId);
+    const buf = opts.bytes ?? await readArtifactBytes(art);
+    const kind = (opts.kind ?? art.kind) as FileKind;
+    const ex = await extractPages(kind, buf);
+    const ocr: OcrMap = { ...(doc.ocr as OcrMap) };
+    const pending = ex.ocrJobs.filter((j) => !ocr[String(j.page)]);
+    if (pending.length) {
+      const { ocrImage, renderPdfPage } = await import('./ocr');
+      for (const j of pending) {
+        if (Date.now() > deadline - 12_000) {
+          await db.update(schema.knowledgeDocs).set({ ocr, progress: { done: Object.keys(ocr).length, total: ex.ocrJobs.length, stage: 'ocr' }, lockedUntil: null }).where(eq(schema.knowledgeDocs.id, doc.id));
+          publish({ type: 'data', scope: 'knowledge' });
+          return getKnowledge(doc.id);   // resumes in the background queue
+        }
+        let r: { text: string; confidence: number; ms: number };
+        try { r = await ocrImage(j.bytes ?? await renderPdfPage(buf, j.pdfPage!, 2)); }
+        catch (e: any) { r = { text: '', confidence: 0, ms: 0 }; console.error('[ocr]', e?.message); }
+        ocr[String(j.page)] = { text: r.text, confidence: r.confidence, ms: r.ms };
+        await db.update(schema.knowledgeDocs).set({ ocr, progress: { done: Object.keys(ocr).length, total: ex.ocrJobs.length, stage: 'ocr' } }).where(eq(schema.knowledgeDocs.id, doc.id));
+      }
+    }
+    const r = combine(ex, ocr);
     await db.delete(schema.knowledgeChunks).where(eq(schema.knowledgeChunks.docId, doc.id));
     for (let i = 0; i < r.chunks.length; i += 200) {
       await db.insert(schema.knowledgeChunks).values(r.chunks.slice(i, i + 200).map((c) => ({ docId: doc.id, page: c.page, printed: c.printed, section: c.section.slice(0, 300), kind: c.kind, text: c.text })));
     }
     const status = !r.chunks.length ? 'failed' : r.blocking ? 'needs_review' : 'ready';
-    // Compare with the active guideline of the same collection, so the leader can decide whether to switch.
     let diff: any = null;
     if (doc.collection === 'guideline') {
       const [active] = await db.select().from(schema.knowledgeDocs).where(and(eq(schema.knowledgeDocs.collection, 'guideline'), eq(schema.knowledgeDocs.active, true)));
       if (active && active.id !== doc.id) { const d = diffRules(active.rules as Rule[], r.rules); diff = { against: active.id, added: d.added.slice(0, 80), removed: d.removed.slice(0, 80), changed: d.changed.slice(0, 80), unchanged: d.unchanged }; }
     }
-    await db.update(schema.knowledgeDocs).set({ status, pageCount: r.pages.length, headings: r.headings, rules: r.rules, issues: r.issues, diff, processedAt: new Date() }).where(eq(schema.knowledgeDocs.id, doc.id));
-    // The first guideline becomes active automatically; later versions wait for the leader's decision.
+    await db.update(schema.knowledgeDocs).set({ status, pageCount: Math.max(r.pages.length, ...r.pages.map((p) => p.page), 0), headings: r.headings, rules: r.rules, issues: r.issues, diff, processedAt: new Date(), lockedUntil: null, progress: { done: ex.ocrJobs.length, total: ex.ocrJobs.length, stage: 'done' } }).where(eq(schema.knowledgeDocs.id, doc.id));
     if (doc.collection === 'guideline' && status !== 'failed') {
       const anyActive = await db.select({ id: schema.knowledgeDocs.id }).from(schema.knowledgeDocs).where(and(eq(schema.knowledgeDocs.collection, 'guideline'), eq(schema.knowledgeDocs.active, true)));
       if (!anyActive.length) await db.update(schema.knowledgeDocs).set({ active: true }).where(eq(schema.knowledgeDocs.id, doc.id));
       else { const [lead] = await db.select().from(schema.members).where(eq(schema.members.role, 'ADMIN')); if (lead) await notify(lead.id, `New guideline version ${kbCode(doc.id)} "${doc.title}" uploaded — review the changes before making it active.`, `/knowledge/${doc.id}`); }
     }
   } catch (e: any) {
-    await db.update(schema.knowledgeDocs).set({ status: 'failed', issues: [{ page: null, issue: `Extraction failed: ${e?.message ?? e}` }], processedAt: new Date() }).where(eq(schema.knowledgeDocs.id, doc.id));
+    await db.update(schema.knowledgeDocs).set({ status: 'failed', issues: [{ page: null, issue: `Extraction failed: ${e?.message ?? e}` }], processedAt: new Date(), lockedUntil: null }).where(eq(schema.knowledgeDocs.id, doc.id));
   }
   publish({ type: 'data', scope: 'knowledge' });
-  const [after] = await db.select().from(schema.knowledgeDocs).where(eq(schema.knowledgeDocs.id, doc.id));
-  return after;
+  return getKnowledge(doc.id);
+}
+
+/** Background queue: continues documents that are still queued or mid-OCR (called by the request-scoped worker). */
+export async function drainKnowledge(budgetMs = 200_000) {
+  const t0 = Date.now();
+  const seen = new Set<number>();
+  while (Date.now() - t0 < budgetMs - 20_000) {
+    const [d] = await db.select().from(schema.knowledgeDocs).where(and(inArray(schema.knowledgeDocs.status, ['queued', 'processing']), or(isNull(schema.knowledgeDocs.lockedUntil), lt(schema.knowledgeDocs.lockedUntil, new Date())))).orderBy(asc(schema.knowledgeDocs.id)).limit(1);
+    if (!d || seen.has(d.id)) return;
+    seen.add(d.id);
+    await processKnowledgeDoc(d.id, { budgetMs: budgetMs - (Date.now() - t0) });
+  }
+}
+export async function knowledgePending() {
+  const rows = await db.select({ id: schema.knowledgeDocs.id }).from(schema.knowledgeDocs).where(and(inArray(schema.knowledgeDocs.status, ['queued', 'processing']), or(isNull(schema.knowledgeDocs.lockedUntil), lt(schema.knowledgeDocs.lockedUntil, new Date())))).limit(1);
+  return rows.length > 0;
 }
 
 export async function setActiveGuideline(actor: Actor, docId: number) {

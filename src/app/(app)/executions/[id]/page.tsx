@@ -10,7 +10,7 @@ import { execControlAction } from '../../actions3';
 import { fmtDateTime } from '@/lib/util';
 
 export const dynamic = 'force-dynamic';
-const TONE: Record<string, string> = { QUEUED: 'amber', PLANNING: 'violet', EXECUTING: 'blue', WAITING_APPROVAL: 'amber', WAITING_INPUT: 'amber', BLOCKED: 'red', VERIFYING: 'violet', COMPLETED: 'green', FAILED: 'red', CANCELLED: 'gray',
+const TONE: Record<string, string> = { QUEUED: 'amber', PLANNING: 'violet', EXECUTING: 'blue', WAITING_APPROVAL: 'amber', WAITING_INPUT: 'amber', BLOCKED: 'red', VERIFYING: 'violet', COMPLETED: 'green', PARTIAL: 'amber', FAILED: 'red', CANCELLED: 'gray',
   pending: 'gray', running: 'blue', done: 'green', failed: 'red', skipped: 'gray', waiting_approval: 'amber', waiting_child: 'violet' };
 
 function Output({ v }: { v: any }) {
@@ -26,7 +26,7 @@ export default async function ExecutionPage({ params }: { params: Promise<{ id: 
   if (!d) notFound();
   const { ex, steps, artifacts, children, approvals } = d;
   const mine = ex.requestedBy === me.id || me.role === 'ADMIN';
-  const terminal = ['COMPLETED', 'FAILED', 'CANCELLED'].includes(ex.status);
+  const terminal = ['COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED'].includes(ex.status);
   return (
     <div className="p-4 md:p-6">
       <LiveRefresh />
@@ -38,12 +38,13 @@ export default async function ExecutionPage({ params }: { params: Promise<{ id: 
             {mine && <ActionForm action={execControlAction} className="space-y-2"><input type="hidden" name="id" value={ex.id} /><input type="hidden" name="op" value="input" /><textarea className="input" name="text" rows={3} required placeholder="Answer, or say what you uploaded…" /><Submit>Send and continue</Submit></ActionForm>}
           </Card>}
           {ex.finalReport && <Card title="Final report (built from recorded steps)"><pre className="whitespace-pre-wrap text-[13px] text-white/80">{ex.finalReport}</pre></Card>}
-          <Card title={`Plan${ex.plan ? ` — ${ex.plan.goal} (${ex.plan.source === 'ai' ? 'AI plan, validated' : 'deterministic playbook'})` : ''}`}>
+          <Card title={`Plan${ex.plan ? ` — ${ex.plan.goal} (${ex.plan.source === 'ai' ? 'AI plan, validated' : ex.plan.source === 'workflow' ? `predefined workflow ${ex.workflowId ?? ''}` : 'deterministic playbook'})` : ''}`}>
             {steps.length ? <ol className="space-y-2">{steps.map((s) => (
               <li key={s.id} className="rounded-lg bg-white/[0.03] p-3">
                 <div className="flex flex-wrap items-center gap-2 text-sm"><span className="font-mono text-xs text-white/40">{s.idx + 1}. {s.stepKey}</span><span className="font-mono">{s.tool}</span><Badge tone={TONE[s.status]}>{s.status}</Badge>
                   {s.childExecutionId ? <Link className="text-xs text-sky-300" href={`/executions/${s.childExecutionId}`}>{execCode(s.childExecutionId)}</Link> : null}
                   {s.approvalId ? <Link className="text-xs text-amber-300" href="/approvals">approval #{s.approvalId}</Link> : null}
+                  {s.errorClass ? <Badge tone="gray">{s.errorClass}</Badge> : null}{(s.attempts ?? 0) > 1 ? <span className="text-[11px] text-white/40">{s.attempts} attempts</span> : null}
                   <span className="ml-auto text-[11px] text-white/35">{s.finishedAt ? fmtDateTime(s.finishedAt) : ''}</span></div>
                 <div className="mt-1 text-xs text-white/60">{s.summary}</div>
                 {s.error && s.status !== 'done' && <div className="mt-1 text-xs text-rose-300">{s.error}</div>}
@@ -65,7 +66,7 @@ export default async function ExecutionPage({ params }: { params: Promise<{ id: 
           {children.length > 0 && <Card title="Delegated to"><ul className="space-y-1 text-sm">{children.map((c) => <li key={c.id}><Link className="text-sky-300" href={`/executions/${c.id}`}>{execCode(c.id)}</Link> {c.agentId} <Badge tone={TONE[c.status]}>{c.status}</Badge></li>)}</ul></Card>}
           {approvals.length > 0 && <Card title="Approvals"><ul className="space-y-1 text-xs">{approvals.map((a) => <li key={a.id}>#{a.id} <Badge>{a.status}</Badge> {a.summary}{a.resultNote ? <div className="text-white/45">{a.resultNote}</div> : null}</li>)}</ul></Card>}
           {mine && !terminal && <ActionForm action={execControlAction} confirm="Cancel this execution?"><input type="hidden" name="id" value={ex.id} /><input type="hidden" name="op" value="cancel" /><button className="btn-danger w-full">Cancel</button></ActionForm>}
-          {mine && (ex.status === 'FAILED' || ex.status === 'BLOCKED') && <ActionForm action={execControlAction}><input type="hidden" name="id" value={ex.id} /><input type="hidden" name="op" value="retry" /><button className="btn-ghost w-full">Retry from checkpoint</button></ActionForm>}
+          {mine && (['FAILED', 'PARTIAL', 'BLOCKED'].includes(ex.status)) && <ActionForm action={execControlAction}><input type="hidden" name="id" value={ex.id} /><input type="hidden" name="op" value="retry" /><button className="btn-ghost w-full">Retry from checkpoint</button></ActionForm>}
         </div>
       </div>
     </div>

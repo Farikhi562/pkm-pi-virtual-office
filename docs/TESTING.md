@@ -40,3 +40,22 @@ Run on 20 December 2026 in a Linux build environment (Node.js 22, PostgreSQL 16,
 **Test doubles:** the LLM is a local HTTP server speaking the Ollama API; Telegram and Meta HTTP calls are intercepted in-process. **No real Telegram, WhatsApp, Instagram or Microsoft account was contacted** — those need your credentials (Integrations page) and are untested against the live services until then.
 
 **3D performance (headless Chrome, software WebGL — real GPUs are much faster):** page load (DOMContentLoaded) 0.1–0.4 s, ~0.5 MB transferred for the office page; JS heap 44–53 MB; idle scene renders at a capped low rate (2.6 fps measured in software rendering, Balanced) instead of continuously; full rate (≈60 frames/s) while dragging the camera; 0 frames rendered while the tab is hidden; the 2D workspace works without WebGL (mobile 390 px checked).
+
+## 4.0 results (20 December 2026, local build environment)
+
+| Check | Result |
+|---|---|
+| TypeScript, ESLint | ✅ clean |
+| All tests (unit + integration, real PostgreSQL) | ✅ 90/90 (11 files) |
+| Production build | ✅ (largest server function ≈ 101 MB traced incl. OCR engine + language data, under Vercel's 250 MB limit) |
+
+**`tests/integration/v4.test.ts` (20 tests):**
+- OCR on a real image-only PDF made from guide pages 11 and 13 (`tests/fixtures/scanned-guide-p11-p13.pdf`): both pages read in order with confidence > 60 %, the right text on the right page; OCR of a rendered page image (confidence > 70 %); a blank image is *not* reported as read.
+- ZIP bomb rejected; `.xls` read and converted; legacy `.doc` (made with LibreOffice) read.
+- Native charts (column + pie) found by the verifier and by ExcelJS, named range present; a cell edit creates version 2 while the original bytes stay identical, history recorded; pivot summary with a chart verifies.
+- Direct-upload registration refuses a wrong checksum, wrong size, path traversal and content that does not match the extension; repeated registration is idempotent.
+- A transient error (`ECONNRESET`) is retried from the checkpoint and the retried step does not create a second file; a failing step skips only its dependent step and the run ends **PARTIAL** with an absolute file link and a "Gagal (1)" section; PDF and DOCX outputs re-opened with pages and all required headings found.
+- Workflows: Dian's budget report first **pauses** because no guideline is active, resumes on the same fixed plan after the guide is uploaded and ends with a verified workbook (≥ 2 native charts) and report; Chantika's partner report creates one follow-up task and a second run does not duplicate it; Fawwaz's backlog report flags a feature marked done without a test result; Fauzan's weekly briefing produces 2 verified files; every workflow uses only allowlisted tools.
+- Integration health: a passing live check = *Connected but unverified*; a recorded signed event = *Connected and verified*; HTTP 429 = *Rate limited* with the error shown; new credentials reset verification; Meta codes 190/4/10 mapped. OneDrive: sync-back succeeds while the eTag matches; after a simulated outside change it is a conflict, nothing is overwritten, and history shows import → sync_back → sync_conflict.
+
+**Still not tested against real accounts:** Telegram bot, WhatsApp Cloud API, Instagram, Microsoft Graph/OneDrive (all HTTP calls intercepted in tests), and real Gemini/Groq inference. Large browser uploads to Vercel Blob need a logged-in browser on the live site.

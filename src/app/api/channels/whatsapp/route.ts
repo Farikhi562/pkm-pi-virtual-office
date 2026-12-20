@@ -1,5 +1,5 @@
 import { after } from 'next/server';
-import { loadIntegration, verifyMetaSignature } from '@/lib/channels/integrations';
+import { loadIntegration, markVerified, verifyMetaSignature } from '@/lib/channels/integrations';
 import { handleWhatsappPayload, whatsappVerify } from '@/lib/channels/whatsapp';
 
 export const dynamic = 'force-dynamic';
@@ -15,6 +15,7 @@ export async function POST(req: Request) {
   const raw = await req.text();
   const c = await loadIntegration('whatsapp');
   if (!verifyMetaSignature(raw, req.headers.get('x-hub-signature-256'), c.secrets.appSecret)) return new Response('Invalid signature', { status: 401 });
+  after(() => markVerified('whatsapp', 'signed webhook event received from Meta').catch(() => {}));
   const body = JSON.parse(raw);
   after(async () => {
     try { await handleWhatsappPayload(body); } catch (e) { console.error('[whatsapp]', e); }

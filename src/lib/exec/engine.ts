@@ -18,11 +18,14 @@ import { createApproval } from '@/lib/services/core';
 import { artCode } from '@/lib/files';
 import { activeGuideline, kbCode } from '@/lib/knowledge/service';
 import { TOOLS, canUseTool, toolsFor, type ToolCtx } from './tools';
+import { classifyError, MAX_ATTEMPTS, RETRYABLE, toolTimeout, withTimeout } from './errors';
+import { idemScope } from './idem';
+import { appUrl } from '@/lib/runtime';
 
 export type Execution = typeof schema.executions.$inferSelect;
 export type Step = typeof schema.executionSteps.$inferSelect;
 export const execCode = (id: number) => `EXEC-${String(id).padStart(3, '0')}`;
-const TERMINAL = ['COMPLETED', 'FAILED', 'CANCELLED'];
+const TERMINAL = ['COMPLETED', 'PARTIAL', 'FAILED', 'CANCELLED'];
 const RUNNABLE = ['QUEUED', 'PLANNING', 'EXECUTING', 'VERIFYING'];
 const LEASE_MS = 5 * 60_000;
 const MAX_STEPS = 12;
@@ -37,14 +40,21 @@ async function patch(id: number, v: Partial<Execution>) {
 }
 
 // ------------------------------------------------------------------ create / control
-export async function createExecution(input: { agentId: string; instruction: string; requestedBy: string | null; channel?: string; channelRef?: string | null; parentId?: number | null }) {
+export async function createExecution(input: { agentId: string; instruction: string; requestedBy: string | null; channel?: string; channelRef?: string | null; parentId?: number | null; workflowId?: string; plan?: { goal: string; steps: PlanStep[] } }) {
   const instruction = input.instruction.trim().slice(0, 4000);
   if (instruction.length < 5) throw new Error('The instruction is empty.');
   const [agent] = await db.select().from(schema.agents).where(eq(schema.agents.id, input.agentId));
   if (!agent) throw new Error(`Unknown agent "${input.agentId}".`);
   const dup = await db.select().from(schema.executions).where(and(eq(schema.executions.agentId, input.agentId), eq(schema.executions.instruction, instruction), inArray(schema.executions.status, RUNNABLE), input.parentId ? eq(schema.executions.parentId, input.parentId) : isNull(schema.executions.parentId)));
   if (dup.length) return { execution: dup[0], duplicate: true };
-  const [ex] = await db.insert(schema.executions).values({ agentId: input.agentId, instruction, requestedBy: input.requestedBy, channel: input.channel ?? 'app', channelRef: input.channelRef ?? null, parentId: input.parentId ?? null }).returning();
+  const [ex] = await db.insert(schema.executions).values({ agentId: input.agentId, instruction, requestedBy: input.requestedBy, channel: input.channel ?? 'app', channelRef: input.channelRef ?? null, parentId: input.parentId ?? null, workflowId: input.workflowId ?? null }).returning();
+  if (input.plan) {
+    // Predefined workflow: fixed plan, validated against the tool allowlist like any other plan.
+    const bad = input.plan.steps.filter((s) => !canUseTool(input.agentId, s.tool));
+    if (bad.length) throw new Error(`Workflow uses tools not allowed for ${input.agentId}: ${bad.map((s) => s.tool).join(', ')}`);
+    await db.insert(schema.executionSteps).values(input.plan.steps.map((s, k) => ({ executionId: ex.id, idx: k, stepKey: s.id, tool: s.tool, input: s.input, summary: s.why, idempotencyKey: `exec:${ex.id}:r1:${s.id}` })));
+    await patch(ex.id, { plan: { goal: input.plan.goal, source: 'workflow', steps: input.plan.steps }, status: 'EXECUTING', memory: { _round: 1 }, cursor: 0 });
+  }
   await event(ex, 'queued', `received from ${input.requestedBy ?? (input.parentId ? execCode(input.parentId) : 'system')} via ${ex.channel}: ${instruction.slice(0, 120)}`);
   await logActivity(input.requestedBy ? 'member' : 'agent', input.requestedBy ?? 'coordinator', 'exec.create', `${execCode(ex.id)} → ${agent.name}: ${instruction.slice(0, 160)}`);
   kick();
@@ -65,6 +75,14 @@ export async function provideInput(id: number, by: string, text: string) {
   const ex = await getExecution(id);
   if (ex.status !== 'WAITING_INPUT' && ex.status !== 'BLOCKED') throw new Error(`${execCode(id)} is not waiting for input.`);
   const memory = { ...ex.memory, _inputs: [...(ex.memory._inputs ?? []), { by, text: text.slice(0, 2000), at: new Date().toISOString() }] };
+  if (ex.workflowId && ex.plan) {
+    // Predefined workflow: keep the fixed plan and resume at the step that asked for input.
+    await db.update(schema.executionSteps).set({ status: 'pending', error: null, startedAt: null }).where(and(eq(schema.executionSteps.executionId, id), inArray(schema.executionSteps.status, ['failed', 'running'])));
+    await patch(id, { status: 'EXECUTING', waitingFor: null, error: null, memory });
+    await event(ex, 'input', `input received from ${by}; resuming workflow from the checkpoint`);
+    kick();
+    return;
+  }
   // The old plan is superseded: unfinished steps will not run; finished steps and their files are kept.
   await db.update(schema.executionSteps).set({ status: 'skipped', error: 'superseded by re-plan' }).where(and(eq(schema.executionSteps.executionId, id), inArray(schema.executionSteps.status, ['pending', 'failed', 'running'])));
   await patch(id, { status: 'QUEUED', plan: null, waitingFor: null, error: null, memory });
@@ -74,8 +92,9 @@ export async function provideInput(id: number, by: string, text: string) {
 
 export async function retryExecution(id: number) {
   const ex = await getExecution(id);
-  if (!['FAILED', 'BLOCKED'].includes(ex.status)) throw new Error(`${execCode(id)} is ${ex.status}; only failed or blocked runs can be retried.`);
-  await db.update(schema.executionSteps).set({ status: 'pending', error: null }).where(and(eq(schema.executionSteps.executionId, id), eq(schema.executionSteps.status, 'failed')));
+  if (!['FAILED', 'PARTIAL', 'BLOCKED'].includes(ex.status)) throw new Error(`${execCode(id)} is ${ex.status}; only failed, partial or blocked runs can be retried.`);
+  await db.update(schema.executionSteps).set({ status: 'pending', error: null, errorClass: null, attempts: 0 }).where(and(eq(schema.executionSteps.executionId, id), eq(schema.executionSteps.status, 'failed')));
+  await db.update(schema.executionSteps).set({ status: 'pending', error: null }).where(and(eq(schema.executionSteps.executionId, id), eq(schema.executionSteps.status, 'skipped'), sql`${schema.executionSteps.error} like 'depends on failed step%'`));
   await patch(id, { status: ex.plan ? 'EXECUTING' : 'QUEUED', error: null, waitingFor: null, finishedAt: null });
   kick();
 }
@@ -98,7 +117,7 @@ export async function executionDetail(id: number) {
 export async function listExecutions(limit = 60) { return db.select().from(schema.executions).orderBy(desc(schema.executions.id)).limit(limit); }
 
 // ------------------------------------------------------------------ planning
-interface PlanStep { id: string; tool: string; input: any; why: string }
+export interface PlanStep { id: string; tool: string; input: any; why: string }
 const has = (s: string, ...w: RegExp[]) => w.some((r) => r.test(s));
 
 /** Deterministic plans for the team's most common requests (used when the AI plan is unusable, and shown to the AI as a recommendation). */
@@ -285,8 +304,8 @@ export async function runSlice(id: number, budgetMs = 200_000) {
         const ctx: ToolCtx = { executionId: ex.id, agentId: ex.agentId, requestedBy: ex.requestedBy, stepKey: next.stepKey, idempotencyKey: next.idempotencyKey, memory: ex.memory, instruction: [ex.instruction, ...(ex.memory._inputs ?? []).map((x: any) => `Tambahan dari ${x.by}: ${x.text}`)].join('\n') };
         try {
           if (!tool || !canUseTool(ex.agentId, next.tool)) throw new Error(`Tool ${next.tool} is not allowed for ${ex.agentId}.`);
-          const input = resolveRefs(tool.schema.parse(next.input), ex.memory);
-          const r = await tool.run(input, ctx);
+          const input = tool.schema.parse(resolveRefs(next.input, ex.memory));
+          const r = await idemScope.run({ key: next.idempotencyKey, n: 0 }, () => withTimeout(tool.run(input, ctx), toolTimeout(next.tool), next.tool));
           if (r.delegate) {
             const { execution: child } = await createExecution({ agentId: r.delegate.agentId, instruction: r.delegate.instruction, requestedBy: ex.requestedBy, parentId: ex.id, channel: 'internal' });
             await db.update(schema.executionSteps).set({ status: 'waiting_child', childExecutionId: child.id, summary: `delegated to ${r.delegate.agentId} as ${execCode(child.id)}` }).where(eq(schema.executionSteps.id, next.id));
@@ -316,11 +335,23 @@ export async function runSlice(id: number, budgetMs = 200_000) {
             return await blockOnProvider(ex, e.message);
           }
           const msg = e?.issues ? `invalid input: ${e.issues.map((x: any) => x.message).join('; ')}` : (e?.message ?? String(e));
-          await finishStep(ex, next, 'failed', null, `failed: ${msg}`, msg);
-          await patch(ex.id, { status: 'FAILED', error: `${next.tool}: ${msg}`, finishedAt: new Date() });
-          await event(ex, 'failed', `${next.tool} failed: ${msg}`);
-          await report(await getExecution(ex.id), false);
-          return;
+          const cls = classifyError(e);
+          const attempts = (next.attempts ?? 0) + 1;
+          if (RETRYABLE.includes(cls) && attempts < MAX_ATTEMPTS) {
+            // Transient problem: keep the checkpoint, retry the same step (same idempotency key → no duplicate files/messages).
+            await db.update(schema.executionSteps).set({ status: 'pending', attempts, errorClass: cls, error: `attempt ${attempts} failed (${cls}): ${msg}`.slice(0, 900), startedAt: null }).where(eq(schema.executionSteps.id, next.id));
+            await event(ex, 'retry', `${next.tool} ${cls} error, retry ${attempts}/${MAX_ATTEMPTS - 1}: ${msg.slice(0, 160)}`);
+            const wait = (cls === 'rate_limited' ? 10_000 : 2_000) * attempts;
+            if (Date.now() - t0 + wait > budgetMs) return;
+            await new Promise((res) => setTimeout(res, wait));
+            continue;
+          }
+          await db.update(schema.executionSteps).set({ attempts, errorClass: cls }).where(eq(schema.executionSteps.id, next.id));
+          await finishStep(ex, next, 'failed', null, `failed (${cls}): ${msg}`, msg);
+          const skipped = await skipDependents(ex.id, next.stepKey);
+          await event(ex, 'step_failed', `${next.tool} failed (${cls}): ${msg}${skipped.length ? `; skipped dependent step(s) ${skipped.join(', ')}` : ''}; independent steps continue`);
+          ex = await getExecution(ex.id);
+          continue;
         }
       }
       await patch(ex.id, { status: 'VERIFYING' });
@@ -332,15 +363,33 @@ export async function runSlice(id: number, budgetMs = 200_000) {
       await event(ex, 'verifying', 'checking all deliverables');
       const v = await verifyExecution(ex);
       await patch(ex.id, { verification: v as any });
-      const ok = v.ok;
-      await patch(ex.id, { status: ok ? 'COMPLETED' : 'FAILED', finishedAt: new Date(), error: ok ? null : `verification: ${v.problems.join('; ')}` });
-      await report(await getExecution(ex.id), ok);
+      const all = await db.select().from(schema.executionSteps).where(eq(schema.executionSteps.executionId, ex.id));
+      const done = all.filter((x) => x.status === 'done').length;
+      // PARTIAL only when something usable was delivered: at least one verified file, or (for runs without files) completed steps.
+      // A run whose files all fail verification is FAILED, never "partially completed".
+      const status = v.ok ? 'COMPLETED' : (v.files.some((f) => f.verified) || (!v.files.length && done > 0)) ? 'PARTIAL' : 'FAILED';
+      await patch(ex.id, { status, finishedAt: new Date(), error: v.ok ? null : v.problems.join('; ').slice(0, 900) });
+      await report(await getExecution(ex.id), v.ok);
     }
   } finally {
     await release(id);
   }
 }
 
+/** Marks every not-yet-run step that (directly or indirectly) uses the failed step's output as skipped. */
+async function skipDependents(executionId: number, failedKey: string) {
+  const steps = await db.select().from(schema.executionSteps).where(eq(schema.executionSteps.executionId, executionId)).orderBy(asc(schema.executionSteps.idx));
+  const bad = new Set([failedKey]); const out: string[] = [];
+  for (const st of steps) {
+    if (st.status !== 'pending') continue;
+    const j = JSON.stringify(st.input ?? {});
+    const uses = [...bad].some((k) => j.includes(`"$${k}.`) || j.includes(`"fromStep":"${k}"`) || new RegExp(`"use":\\[[^\\]]*"${k}"`).test(j));
+    if (!uses) continue;
+    bad.add(st.stepKey); out.push(st.stepKey);
+    await db.update(schema.executionSteps).set({ status: 'skipped', error: `depends on failed step ${failedKey}`, finishedAt: new Date() }).where(eq(schema.executionSteps.id, st.id));
+  }
+  return out;
+}
 async function finishStep(ex: Execution, step: Step, status: 'done' | 'failed' | 'skipped', output: any, summary: string, error: string | null) {
   await db.update(schema.executionSteps).set({ status, output, summary: summary.slice(0, 1000), error, finishedAt: new Date() }).where(eq(schema.executionSteps.id, step.id));
   if (status === 'done' || output) {
@@ -379,7 +428,7 @@ async function verifyExecution(ex: Execution) {
   const files = await db.select().from(schema.artifacts).where(eq(schema.artifacts.executionId, ex.id));
   for (const f of files) {
     if (f.verified) continue;
-    const t = f.kind === 'xlsx' ? TOOLS['spreadsheet.verify'] : f.kind === 'docx' || f.kind === 'md' ? TOOLS['document.verify'] : null;
+    const t = f.kind === 'xlsx' ? TOOLS['spreadsheet.verify'] : f.kind === 'docx' || f.kind === 'md' || f.kind === 'pdf' ? TOOLS['document.verify'] : null;
     if (!t) continue;
     const r = await t.run({ artifactId: f.id }, { executionId: ex.id, agentId: ex.agentId, requestedBy: ex.requestedBy, stepKey: 'verify', idempotencyKey: `exec:${ex.id}:verify:${f.id}`, memory: ex.memory, instruction: ex.instruction });
     if (!r.output?.ok) problems.push(r.summary);
@@ -402,15 +451,31 @@ async function report(ex: Execution, ok: boolean) {
     if (s.tool === 'spreadsheet.import_preview' && o?.problems?.length) pendingHuman.push(`${o.problems.length} spreadsheet row(s) need correction before import`);
     if (s.status === 'skipped' && s.error !== 'superseded by re-plan') pendingHuman.push(`Not done: ${s.tool} (${s.error ?? 'skipped'})`);
   }
+  const label: Record<string, string> = { COMPLETED: 'Completed (selesai & terverifikasi)', PARTIAL: 'Partially completed (sebagian selesai)', WAITING_APPROVAL: 'Waiting approval', WAITING_INPUT: 'Waiting input', BLOCKED: 'Blocked', FAILED: 'Failed (tidak selesai)', CANCELLED: 'Cancelled' };
+  const icon: Record<string, string> = { COMPLETED: '✅', PARTIAL: '🟡', FAILED: '❌', BLOCKED: '⛔', CANCELLED: '⏹' };
+  const base = appUrl().replace(/\/$/, '');
+  const fileLine = (f: typeof files[number]) => `• ${artCode(f.id)} ${f.fileName} — ${f.verified ? 'terverifikasi' : 'BELUM terverifikasi'}${(f.verification as any)?.problems?.length ? ` (${(f.verification as any).problems.join('; ')})` : ''}\n  ${base}/api/artifacts/${f.id}`;
+  const group = (st: string[]) => steps.filter((x) => st.includes(x.status) && x.error !== 'superseded by re-plan');
+  const line = (x: Step) => `• ${x.tool} — ${x.summary ?? ''}${x.error && x.status !== 'done' ? ` (${x.errorClass ? `${x.errorClass}: ` : ''}${x.error})` : ''}${x.attempts && x.attempts > 1 ? ` [${x.attempts} attempts]` : ''}`;
+  // Evidence/source references actually present in the step outputs (never invented).
+  const refs = new Set<string>();
+  for (const x of steps) if (x.status === 'done') { const j = JSON.stringify(x.output ?? ''); for (const m of j.matchAll(/\b(?:EV|TASK|KB)-\d+(?: p\.\d+(?: \(hal\. [^)]+\))?)?/g)) { refs.add(m[0]); if (refs.size >= 15) break; } }
+  // External messages: "accepted by the API" is not "delivered".
+  const msgs = await db.select({ id: schema.messages.id, status: schema.messages.status, error: schema.messages.error, channel: schema.conversations.channel }).from(schema.messages).innerJoin(schema.conversations, eq(schema.conversations.id, schema.messages.conversationId)).where(and(eq(schema.messages.executionId, ex.id), eq(schema.messages.direction, 'out')));
+  const done = group(['done']), waiting = group(['waiting_approval', 'waiting_child']), failed = group(['failed']), skipped = group(['skipped']);
   const lines = [
-    `${ok ? '✅' : '⚠️'} ${execCode(ex.id)} · ${agent.name} · ${ok ? 'selesai & terverifikasi' : ex.status === 'FAILED' ? 'tidak selesai' : ex.status}`,
+    `${icon[ex.status] ?? '⚠️'} ${execCode(ex.id)} · ${agent.name} · ${label[ex.status] ?? ex.status}`,
     `Permintaan: ${ex.instruction}`,
-    '',
-    'Yang dikerjakan:',
-    ...steps.map((s) => `${s.status === 'done' ? '✓' : s.status === 'failed' ? '✗' : s.status === 'skipped' ? '–' : '…'} ${s.tool} — ${s.summary ?? ''}${s.error && s.status !== 'done' ? ` (${s.error})` : ''}`),
+    `Detail: ${base}/executions/${ex.id}`,
+    ...(done.length ? ['', `Selesai (${done.length}):`, ...done.map(line)] : []),
+    ...(waiting.length ? ['', `Menunggu persetujuan/agen lain (${waiting.length}):`, ...waiting.map(line)] : []),
+    ...(failed.length ? ['', `Gagal (${failed.length}):`, ...failed.map(line)] : []),
+    ...(skipped.length ? ['', `Tidak dijalankan (${skipped.length}):`, ...skipped.map(line)] : []),
     '',
     files.length ? 'File:' : 'File: (tidak ada)',
-    ...files.map((f) => `• ${artCode(f.id)} ${f.fileName} — ${f.verified ? 'terverifikasi' : 'BELUM terverifikasi'}`),
+    ...files.map(fileLine),
+    ...(msgs.length ? ['', 'Pesan keluar:', ...msgs.map((m) => `• ${m.channel} #${m.id}: ${m.status === 'delivered' || m.status === 'read' ? `terkirim & diterima (${m.status}, dilaporkan penyedia)` : m.status === 'sent' ? 'diterima API penyedia — status pengiriman belum dikonfirmasi' : m.status === 'failed' ? `gagal: ${m.error ?? ''}` : `${m.status} (belum dikirim)`}`)] : []),
+    ...(refs.size ? ['', `Rujukan bukti/sumber: ${[...refs].join(', ')}`] : []),
     ...(pendingHuman.length ? ['', 'Masih perlu tindakan manusia:', ...pendingHuman.slice(0, 12).map((x) => `• ${x}`)] : []),
     ...(ex.error ? ['', `Masalah: ${ex.error}`] : []),
     '',
@@ -418,10 +483,10 @@ async function report(ex: Execution, ok: boolean) {
   ];
   const finalReport = lines.join('\n');
   await patch(ex.id, { finalReport });
-  await event(ex, ok ? 'completed' : 'failed', ok ? `completed with ${files.length} file(s)` : `ended: ${ex.error ?? ex.status}`);
-  await logActivity('agent', ex.agentId, ok ? 'exec.completed' : 'exec.failed', `${execCode(ex.id)} ${ex.instruction.slice(0, 120)}`);
+  await event(ex, ok ? 'completed' : ex.status === 'PARTIAL' ? 'partial' : 'failed', ok ? `completed with ${files.length} file(s)` : `ended ${ex.status.toLowerCase()}: ${ex.error ?? ''}`.slice(0, 400));
+  await logActivity('agent', ex.agentId, ok ? 'exec.completed' : ex.status === 'PARTIAL' ? 'exec.partial' : 'exec.failed', `${execCode(ex.id)} ${ex.instruction.slice(0, 120)}`);
   await setAgentStatus(ex.agentId, ok ? 'COMPLETED' : 'BLOCKED', ok ? `${execCode(ex.id)} done` : `${execCode(ex.id)}: ${ex.error ?? 'failed'}`.slice(0, 280), null);
-  await tellRequester(ex, `${agent.name} ${ok ? 'finished' : 'could not finish'} ${execCode(ex.id)}`, `/executions/${ex.id}`, { report: finalReport, answer: (writeStep?.output as any)?.markdown ?? null, fileIds: files.map((f) => f.id) });
+  await tellRequester(ex, `${agent.name} ${ok ? 'finished' : ex.status === 'PARTIAL' ? 'partially finished' : 'could not finish'} ${execCode(ex.id)}`, `/executions/${ex.id}`, { report: finalReport, answer: (writeStep?.output as any)?.markdown ?? null, fileIds: files.map((f) => f.id) });
   if (ex.parentId) kick();
 }
 

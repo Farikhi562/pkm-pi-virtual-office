@@ -1,21 +1,24 @@
 import Link from 'next/link';
 import { requireMember } from '@/lib/auth';
-import { COLLECTIONS, kbCode, listKnowledge, searchKnowledge } from '@/lib/knowledge/service';
-import { filesEnabled, maxUploadBytes } from '@/lib/files';
+import { COLLECTIONS, kbCode, knowledgePending, listKnowledge, searchKnowledge } from '@/lib/knowledge/service';
+import { kickWorker } from '@/lib/agents/orchestrator';
+import { filesEnabled, largeUploadBytes, largeUploadsEnabled, maxUploadBytes } from '@/lib/files';
+import { LargeUpload } from '@/components/LargeUpload';
 import { ActionForm, Submit } from '@/components/ActionForm';
 import { Badge, Card, Empty, Field, PageHeader } from '@/components/ui';
 import { Dropzone } from '@/components/Dropzone';
 import { LiveRefresh } from '@/components/LiveRefresh';
-import { uploadKnowledgeAction } from '../actions3';
+import { registerUploadAction, uploadKnowledgeAction } from '../actions3';
 import { fmtDateTime } from '@/lib/util';
 
 export const dynamic = 'force-dynamic';
-const ST: Record<string, string> = { ready: 'green', needs_review: 'amber', processing: 'violet', uploaded: 'gray', failed: 'red' };
+const ST: Record<string, string> = { ready: 'green', needs_review: 'amber', processing: 'violet', queued: 'violet', uploaded: 'gray', failed: 'red' };
 
 export default async function KnowledgePage({ searchParams }: { searchParams: Promise<{ q?: string; all?: string }> }) {
   const me = await requireMember();
   const sp = await searchParams;
   const docs = await listKnowledge();
+  if (await knowledgePending()) kickWorker();   // continue queued OCR/processing in the background
   const hits = sp.q ? await searchKnowledge(sp.q, { limit: 12, includeInactive: sp.all === '1' }) : [];
   const active = docs.find((d) => d.collection === 'guideline' && d.active);
   return (
@@ -34,17 +37,24 @@ export default async function KnowledgePage({ searchParams }: { searchParams: Pr
           </Card>
           <Card title="Documents">
             {docs.length ? <div className="overflow-x-auto"><table className="tbl"><thead><tr><th>ID</th><th>Title</th><th>Type</th><th>Version</th><th>Status</th><th>Pages</th><th>Uploaded</th></tr></thead>
-              <tbody>{docs.map((d) => <tr key={d.id}><td className="font-mono text-xs"><Link className="text-sky-300" href={`/knowledge/${d.id}`}>{kbCode(d.id)}</Link></td><td><Link href={`/knowledge/${d.id}`} className="hover:underline">{d.title}</Link> {d.active && <Badge tone="green">active</Badge>}</td><td className="text-xs">{COLLECTIONS[d.collection as keyof typeof COLLECTIONS] ?? d.collection}</td><td className="text-xs">{d.versionLabel || '—'}</td><td><Badge tone={ST[d.status]}>{d.status}</Badge></td><td className="text-xs">{d.pageCount}</td><td className="text-xs text-white/45">{d.uploadedBy} · {fmtDateTime(d.createdAt)}</td></tr>)}</tbody></table></div> : <Empty>No documents yet.</Empty>}
+              <tbody>{docs.map((d) => <tr key={d.id}><td className="font-mono text-xs"><Link className="text-sky-300" href={`/knowledge/${d.id}`}>{kbCode(d.id)}</Link></td><td><Link href={`/knowledge/${d.id}`} className="hover:underline">{d.title}</Link> {d.active && <Badge tone="green">active</Badge>}</td><td className="text-xs">{COLLECTIONS[d.collection as keyof typeof COLLECTIONS] ?? d.collection}</td><td className="text-xs">{d.versionLabel || '—'}</td><td><Badge tone={ST[d.status]}>{d.status}</Badge>{(d.status === 'processing' || d.status === 'queued') && d.progress.total ? <div className="mt-0.5 text-[10px] text-white/45">OCR {d.progress.done}/{d.progress.total} pages</div> : null}</td><td className="text-xs">{d.pageCount}</td><td className="text-xs text-white/45">{d.uploadedBy} · {fmtDateTime(d.createdAt)}</td></tr>)}</tbody></table></div> : <Empty>No documents yet.</Empty>}
           </Card>
         </div>
         <Card title="Upload">
-          {filesEnabled() ? <ActionForm action={uploadKnowledgeAction} className="space-y-2">
-            <Dropzone multiple accept=".pdf,.docx,.doc,.xlsx,.xls,.csv,.txt,.md,.pptx,.png,.jpg,.jpeg,.webp,.zip" hint={`PDF, DOCX, PPTX, XLSX/CSV, TXT, images, ZIP · max ${Math.round(maxUploadBytes() / 1024 / 1024)} MB`} />
+          {largeUploadsEnabled() ? <>
+            <LargeUpload purpose="knowledge" register={registerUploadAction} maxMb={Math.round(largeUploadBytes() / 1048576)} accept=".pdf,.docx,.doc,.xlsx,.xls,.csv,.txt,.md,.pptx,.png,.jpg,.jpeg,.webp,.zip" hint={`PDF (digital or scanned), DOCX/DOC, PPTX, XLSX/XLS/CSV, TXT, photos, ZIP · up to ${Math.round(largeUploadBytes() / 1048576)} MB each, sent directly to private storage`}
+              extraFields={<>
+              <Field label="Type"><select className="input" name="collection" defaultValue={me.role === 'ADMIN' ? 'guideline' : 'working'}>{Object.entries(COLLECTIONS).map(([k, v]) => <option key={k} value={k} disabled={k === 'guideline' && me.role !== 'ADMIN'}>{v}</option>)}</select></Field>
+              <Field label="Title (optional)"><input className="input" name="title" placeholder="Panduan PKM-PI 2026" /></Field>
+              <Field label="Version label (optional)"><input className="input" name="versionLabel" placeholder="2026 · fix 1" /></Field>
+            </>} />
+            <p className="mt-2 text-[11px] text-white/35">Scanned pages and photos are read with free OCR (Indonesian + English) in the background, page by page; each page keeps its confidence and low-confidence pages are flagged. Tables are rebuilt where the PDF has a text layer. Nothing incomplete is marked “ready”.</p>
+          </> : filesEnabled() ? <ActionForm action={uploadKnowledgeAction} className="space-y-2">
+            <Dropzone multiple accept=".pdf,.docx,.doc,.xlsx,.xls,.csv,.txt,.md,.pptx,.png,.jpg,.jpeg,.webp,.zip" hint={`max ${Math.round(maxUploadBytes() / 1024 / 1024)} MB (local mode)`} />
             <Field label="Type"><select className="input" name="collection" defaultValue={me.role === 'ADMIN' ? 'guideline' : 'working'}>{Object.entries(COLLECTIONS).map(([k, v]) => <option key={k} value={k} disabled={k === 'guideline' && me.role !== 'ADMIN'}>{v}</option>)}</select></Field>
-            <Field label="Title (optional)"><input className="input" name="title" placeholder="Panduan PKM-PI 2026" /></Field>
-            <Field label="Version label (optional)"><input className="input" name="versionLabel" placeholder="2026 · fix 1" /></Field>
+              <Field label="Title (optional)"><input className="input" name="title" placeholder="Panduan PKM-PI 2026" /></Field>
+              <Field label="Version label (optional)"><input className="input" name="versionLabel" placeholder="2026 · fix 1" /></Field>
             <Submit>Upload & process</Submit>
-            <p className="text-[11px] text-white/35">Processing extracts text per page, headings, rules, evaluation weights and dates. Tables and unreadable pages are flagged for a person to check — they are never silently treated as complete. Bigger files can be sent through the Telegram bot (up to 20 MB).</p>
           </ActionForm> : <p className="text-sm text-amber-300">File storage is not connected on this deployment.</p>}
         </Card>
       </div>

@@ -9,6 +9,8 @@ export type Cell = string | number | boolean | null;
 export interface SheetData { name: string; headerRow: number; headers: string[]; rows: Cell[][]; formulas: number; rowCount: number; truncated: boolean }
 export interface WorkbookData { sheets: SheetData[] }
 
+import { absRef, addCharts, inspectCharts, type ChartSpec, type ChartType } from './charts';
+
 const MAX_ROWS = 5000;
 
 async function exceljs() { return (await import('exceljs')).default; }
@@ -63,7 +65,33 @@ export function toNumber(v: Cell): number | null {
   return (neg ? -n : n) / (pct ? 100 : 1);
 }
 
-export async function readWorkbook(kind: 'xlsx' | 'csv', buf: Uint8Array): Promise<WorkbookData> {
+/** Legacy .xls (BIFF) through the SheetJS community build: values only (formatting is not carried over). */
+async function readXls(buf: Uint8Array): Promise<Cell[][][] & { names?: string[] }> {
+  const XLSX = await import('@e965/xlsx');
+  const wb = XLSX.read(Buffer.from(buf), { type: 'buffer', cellDates: true, cellFormula: false, dense: true, sheetRows: MAX_ROWS + 50 });
+  const out: any = wb.SheetNames.map((n) => (XLSX.utils.sheet_to_json(wb.Sheets[n], { header: 1, raw: true, defval: null, blankrows: false }) as any[][]).map((r) => r.map((c) => (c instanceof Date ? c.toISOString().slice(0, 10) : c ?? null))));
+  out.names = wb.SheetNames;
+  return out;
+}
+function sheetFromGrid(name: string, grid: Cell[][], formulas = 0): SheetData {
+  const filled = (r?: Cell[]) => (r ?? []).filter((c) => c !== null && String(c).trim() !== '').length;
+  let h = grid.findIndex((r) => filled(r) >= 2); if (h < 0) h = 0;
+  const width = Math.max(0, ...grid.map((r) => (r ?? []).reduce<number>((m, c, i) => (c !== null && String(c).trim() !== '' ? i + 1 : m), 0)));
+  const headers = Array.from({ length: width }, (_, i) => String(grid[h]?.[i] ?? `Column ${i + 1}`).trim() || `Column ${i + 1}`);
+  const body = grid.slice(h + 1).filter((r) => filled(r) > 0).map((r) => Array.from({ length: width }, (_, i) => r?.[i] ?? null));
+  return { name, headerRow: h + 1, headers, rows: body.slice(0, MAX_ROWS), formulas, rowCount: body.length, truncated: body.length > MAX_ROWS };
+}
+/** Converts a legacy .xls into a new .xlsx (values; the original file is kept unchanged). */
+export async function convertXls(buf: Uint8Array): Promise<Uint8Array> {
+  const grids = await readXls(buf);
+  const Excel = await exceljs();
+  const wb = new Excel.Workbook();
+  grids.forEach((g, i) => { const ws = wb.addWorksheet((grids.names?.[i] ?? `Sheet${i + 1}`).slice(0, 31)); g.forEach((r) => ws.addRow(r)); });
+  return new Uint8Array(await wb.xlsx.writeBuffer() as ArrayBuffer);
+}
+
+export async function readWorkbook(kind: 'xlsx' | 'csv' | 'xls', buf: Uint8Array): Promise<WorkbookData> {
+  if (kind === 'xls') { const grids = await readXls(buf); return { sheets: grids.map((g, i) => sheetFromGrid(grids.names?.[i] ?? `Sheet${i + 1}`, g)) }; }
   if (kind === 'csv') {
     const rows = parseCsv(new TextDecoder().decode(buf));
     return { sheets: [{ name: 'CSV', headerRow: 1, headers: (rows[0] ?? []).map((h, i) => String(h ?? `Column ${i + 1}`)), rows: rows.slice(1, MAX_ROWS + 1), formulas: 0, rowCount: Math.max(0, rows.length - 1), truncated: rows.length - 1 > MAX_ROWS }] };
@@ -137,16 +165,24 @@ export type ColType = 'text' | 'number' | 'currency' | 'percent' | 'date';
 export interface ColSpec { header: string; width?: number; type?: ColType }
 /** A cell may be a value or a formula. Formula cells carry the value computed by the app ("result"). */
 export type OutCell = Cell | { f: string; result: number | string };
+export interface SheetChart { type: ChartType; title: string; catCol: number; valCols: number[]; seriesNames?: string[] }
 export interface SheetSpec {
   name: string; title?: string; note?: string; columns: ColSpec[]; rows: OutCell[][];
   totals?: { label: string; sumCols: number[] }; dataBarCol?: number; highlight?: { col: number; above: number; color?: string }; validation?: { col: number; list: string[] };
+  charts?: SheetChart[];
+  /** Named ranges over a data column (e.g. RAB_Total). */
+  names?: { name: string; col: number }[];
 }
 
 const FMT: Record<ColType, string | undefined> = { text: undefined, number: '#,##0.##', currency: '"Rp" #,##0', percent: '0.0%', date: 'yyyy-mm-dd' };
 export const colLetter = (n: number) => { let s = ''; while (n > 0) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = Math.floor((n - 1) / 26); } return s; };
 
-/** Builds an .xlsx file. Returns the bytes and where the data rows of each sheet start (for cross-sheet formulas). */
+/** Builds an .xlsx file (with native charts when requested). */
 export async function buildWorkbook(specs: SheetSpec[], meta: { creator?: string; title?: string } = {}): Promise<Uint8Array> {
+  return (await buildWorkbookEx(specs, meta)).bytes;
+}
+export async function buildWorkbookEx(specs: SheetSpec[], meta: { creator?: string; title?: string } = {}): Promise<{ bytes: Uint8Array; charts: ChartSpec[]; names: string[] }> {
+  const charts: ChartSpec[] = []; const names: string[] = [];
   const Excel = await exceljs();
   const wb = new Excel.Workbook();
   wb.creator = meta.creator ?? 'PKM-PI Virtual Office'; wb.created = new Date(); wb.title = meta.title ?? '';
@@ -164,7 +200,7 @@ export async function buildWorkbook(specs: SheetSpec[], meta: { creator?: string
       const cell = ws.getCell(r, i + 1); cell.value = c.header;
       cell.font = { bold: true, color: { argb: 'FFFFFFFF' } }; cell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1F3A5F' } };
       cell.alignment = { vertical: 'middle', wrapText: true }; cell.border = { bottom: { style: 'thin' } };
-      ws.getColumn(i + 1).width = c.width ?? Math.min(48, Math.max(10, c.header.length + 4));
+      ws.getColumn(i + 1).width = c.width ?? Math.min(48, Math.max(c.type === 'currency' ? 16 : 10, c.header.length + 4));
       const f = FMT[c.type ?? 'text']; if (f) ws.getColumn(i + 1).numFmt = f;
     });
     for (const row of s.rows) {
@@ -199,21 +235,54 @@ export async function buildWorkbook(specs: SheetSpec[], meta: { creator?: string
       const L = colLetter(s.validation.col + 1);
       for (let rr = first; rr <= last; rr++) ws.getCell(`${L}${rr}`).dataValidation = { type: 'list', allowBlank: true, formulae: [`"${s.validation.list.join(',')}"`] };
     }
+    for (const n of s.names ?? []) if (s.rows.length) {
+      const L = colLetter(n.col + 1);
+      (wb as any).definedNames.add(absRef(ws.name, `${L}${first}:${L}${last}`), n.name); names.push(n.name);
+    }
+    // Native charts next to the data, stacked vertically.
+    (s.charts ?? []).forEach((ch, k) => {
+      if (!s.rows.length) return;
+      const L = colLetter(ch.catCol + 1);
+      charts.push({
+        sheet: ws.name, type: ch.type, title: ch.title,
+        catRef: absRef(ws.name, `${L}${first}:${L}${last}`), categories: s.rows.map((r) => String(cellValue(r[ch.catCol]) ?? '')),
+        series: ch.valCols.map((vc, j) => ({ name: ch.seriesNames?.[j] ?? s.columns[vc].header, ref: absRef(ws.name, `${colLetter(vc + 1)}${first}:${colLetter(vc + 1)}${last}`), values: s.rows.map((r) => cellNumber(r[vc]) ?? 0) })),
+        from: { col: s.columns.length + 1, row: headerRow - 1 + k * 18 }, to: { col: s.columns.length + 9, row: headerRow - 1 + k * 18 + 16 },
+      });
+    });
   }
-  return new Uint8Array(await wb.xlsx.writeBuffer() as ArrayBuffer);
+  const raw = new Uint8Array(await wb.xlsx.writeBuffer() as ArrayBuffer);
+  return { bytes: charts.length ? await addCharts(raw, charts) : raw, charts, names };
 }
+const cellValue = (v: OutCell): Cell => (v && typeof v === 'object' && 'f' in v ? (v.result as any) : (v as Cell));
 const cellNumber = (v: OutCell): number | null => (v && typeof v === 'object' && 'f' in v ? (typeof v.result === 'number' ? v.result : null) : toNumber(v as Cell));
 
 // ---------------- verification ----------------
-export interface Verification { ok: boolean; sheets: string[]; formulas: number; checked: number; mismatches: { cell: string; formula: string; stored: any; computed: any }[]; unsupported: number; notes: string[] }
+export interface Verification { ok: boolean; sheets: string[]; formulas: number; checked: number; mismatches: { cell: string; formula: string; stored: any; computed: any }[]; unsupported: number; notes: string[]; charts: { sheet: string; type: string; title: string; ok: boolean; problem?: string }[] }
 
 /** Re-opens the workbook and recomputes every formula built from SUM, SUMIF, IF, IFERROR, + - * / and cell references. */
-export async function verifyWorkbook(buf: Uint8Array, expect: { sheets?: string[] } = {}): Promise<Verification> {
+export async function verifyWorkbook(buf: Uint8Array, expect: { sheets?: string[]; charts?: number } = {}): Promise<Verification> {
   const Excel = await exceljs();
   const wb = new Excel.Workbook();
-  await wb.xlsx.load(Buffer.from(buf) as any);
+  try { await wb.xlsx.load(Buffer.from(buf) as any); }
+  catch (e: any) { return { ok: false, sheets: [], formulas: 0, checked: 0, mismatches: [], unsupported: 0, notes: [`The file does not open as a workbook: ${e.message}`], charts: [] }; }
   const names: string[] = []; wb.eachSheet((ws) => names.push(ws.name));
-  const res: Verification = { ok: true, sheets: names, formulas: 0, checked: 0, mismatches: [], unsupported: 0, notes: [] };
+  const res: Verification = { ok: true, sheets: names, formulas: 0, checked: 0, mismatches: [], unsupported: 0, notes: [], charts: [] };
+  // Charts: every series must point at an existing range whose value cells are numbers.
+  for (const c of await inspectCharts(buf)) {
+    let problem: string | undefined;
+    for (const ref of c.refs) {
+      const m = /^'?(.+?)'?!\$?([A-Z]+)\$?(\d+):\$?([A-Z]+)\$?(\d+)$/.exec(ref);
+      const ws = m && wb.getWorksheet(m[1].replace(/''/g, "'"));
+      if (!m || !ws) { problem = `reference ${ref} does not resolve`; break; }
+      if (Number(m[5]) > ws.rowCount || Number(m[3]) < 1) { problem = `reference ${ref} is outside the data`; break; }
+    }
+    if (!problem && !c.series) problem = 'chart has no data series';
+    if (!problem && c.type === 'unknown') problem = 'unknown chart type';
+    res.charts.push({ sheet: c.sheet, type: c.type, title: c.title, ok: !problem, problem });
+    if (problem) res.ok = false;
+  }
+  if (expect.charts !== undefined && res.charts.length !== expect.charts) { res.ok = false; res.notes.push(`Expected ${expect.charts} chart(s), found ${res.charts.length}.`); }
   for (const s of expect.sheets ?? []) if (!names.includes(s)) { res.ok = false; res.notes.push(`Missing sheet "${s}".`); }
   const value = (sheet: string, ref: string, depth = 0): number | string | null => {
     const ws = wb.getWorksheet(sheet); if (!ws) throw new Error(`no sheet ${sheet}`);
@@ -280,6 +349,14 @@ class FormulaEval {
   private call(name: string): any {
     if (name === 'SUM') { let s = 0; do { this.ws(); const save = this.i; const r = this.ref(); if (r) { this.i = save; s += this.rangeVals().reduce((a, v) => a + (typeof v === 'number' ? v : 0), 0); } else s += num(this.expr()); } while (this.peek(',') && ++this.i); this.eat(')'); return s; }
     if (name === 'SUMIF') { const crit = this.rangeVals(); this.eat(','); const c = this.expr(); this.eat(','); const vals = this.rangeVals(); this.eat(')'); return crit.reduce((a, k, idx) => a + (String(k) === String(c) && typeof vals[idx] === 'number' ? vals[idx] : 0), 0); }
+    if (name === 'COUNTIFS' || name === 'COUNTIF') {
+      const pairs: [any[], any][] = [];
+      do { const r = this.rangeVals(); this.eat(','); const c = this.expr(); pairs.push([r, c]); } while (this.peek(',') && ++this.i);
+      this.eat(')');
+      const n = pairs[0][0].length; let count = 0;
+      for (let k = 0; k < n; k++) if (pairs.every(([r, c]) => String(r[k] ?? '') === String(c))) count++;
+      return count;
+    }
     if (name === 'IF') { const c = this.expr(); this.eat(','); const a = this.expr(); this.eat(','); const b = this.expr(); this.eat(')'); return num(c) ? a : b; }
     if (name === 'IFERROR') { const save = this.i; try { const v = this.expr(); this.eat(','); this.skipArg(); this.eat(')'); return v; } catch (e) { if (!(e instanceof DivZero)) throw e; this.i = save; this.skipArg(); this.eat(','); const b = this.expr(); this.eat(')'); return b; } }
     if (name === 'ROUND') { const v = num(this.expr()); this.eat(','); const d = num(this.expr()); this.eat(')'); const p = 10 ** d; return Math.round(v * p) / p; }
@@ -290,3 +367,38 @@ class FormulaEval {
 class DivZero extends Error {}
 const num = (v: any) => (typeof v === 'number' ? v : toNumber(v) ?? 0);
 const split = (ref: string): [number, number] => { const m = /^([A-Z]+)(\d+)$/.exec(ref)!; let c = 0; for (const ch of m[1]) c = c * 26 + ch.charCodeAt(0) - 64; return [c, Number(m[2])]; };
+
+// ---------------- pivot-style summary ----------------
+/** Deterministic group-by: sums (and counts) numeric columns per value of a category column. */
+export function pivot(sheet: SheetData, groupCol: number, sumCols: number[]) {
+  const map = new Map<string, { key: string; count: number; sums: number[] }>();
+  for (const r of sheet.rows) {
+    const key = String(r[groupCol] ?? '(kosong)').trim() || '(kosong)';
+    const g = map.get(key) ?? { key, count: 0, sums: sumCols.map(() => 0) };
+    g.count++; sumCols.forEach((c, i) => { g.sums[i] += toNumber(r[c]) ?? 0; });
+    map.set(key, g);
+  }
+  return [...map.values()].sort((a, b) => b.sums[0] - a.sums[0]);
+}
+
+// ---------------- safe cell edits (always a new version) ----------------
+export interface CellEdit { sheet: string; cell: string; value?: string | number | null; formula?: string }
+export async function applyEdits(buf: Uint8Array, edits: CellEdit[]): Promise<{ bytes: Uint8Array; applied: { cell: string; before: any; after: any }[] }> {
+  const Excel = await exceljs();
+  const wb = new Excel.Workbook();
+  await wb.xlsx.load(Buffer.from(buf) as any);
+  const applied: { cell: string; before: any; after: any }[] = [];
+  for (const e of edits) {
+    const ws = wb.getWorksheet(e.sheet);
+    if (!ws) throw new Error(`Sheet "${e.sheet}" not found.`);
+    if (!/^[A-Z]{1,3}\d{1,6}$/.test(e.cell)) throw new Error(`Bad cell address ${e.cell}.`);
+    const c = ws.getCell(e.cell); const before = plain(c.value);
+    if (e.formula) {
+      if (!/^[A-Z0-9_$:!'(),.+\-*/<>=" ]+$/i.test(e.formula)) throw new Error(`Formula for ${e.cell} contains unsupported characters.`);
+      c.value = { formula: e.formula.replace(/^=/, '') } as any;
+    } else c.value = e.value ?? null;
+    applied.push({ cell: `${e.sheet}!${e.cell}`, before, after: e.formula ? `=${e.formula.replace(/^=/, '')}` : e.value ?? null });
+  }
+  wb.calcProperties.fullCalcOnLoad = true;
+  return { bytes: new Uint8Array(await wb.xlsx.writeBuffer() as ArrayBuffer), applied };
+}

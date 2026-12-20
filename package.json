@@ -18,9 +18,13 @@
     "vercel-build": "tsx scripts/migrate.ts && tsx scripts/seed.ts && next build"
   },
   "dependencies": {
+    "@e965/xlsx": "^0.20.3",
+    "@napi-rs/canvas": "^1.2.1",
     "@react-three/drei": "^10.7.6",
     "@react-three/fiber": "^9.3.0",
     "@react-three/postprocessing": "^3.2.2",
+    "@tesseract.js-data/eng": "^1.0.0",
+    "@tesseract.js-data/ind": "^1.0.0",
     "@vercel/blob": "^3.0.0",
     "bcryptjs": "^3.0.3",
     "clsx": "^2.1.1",
@@ -33,12 +37,15 @@
     "lucide-react": "^1.94.0",
     "mammoth": "^1.13.1",
     "next": "^15.5.31",
+    "pdf-lib": "^1.17.1",
     "pg": "^8.23.1",
     "postprocessing": "^6.39.6",
     "react": "^19.1.10",
     "react-dom": "^19.1.10",
+    "tesseract.js": "^7.0.0",
     "three": "^0.180.0",
     "unpdf": "^3.1.0",
+    "word-extractor": "^1.0.4",
     "zod": "^4.6.7"
   },
   "devDependencies": {
