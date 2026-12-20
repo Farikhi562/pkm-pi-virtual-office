@@ -4,7 +4,7 @@
  * There is no generic database or shell tool: agents can only do what is listed here.
  */
 import { z } from 'zod';
-import { and, desc, eq, inArray } from 'drizzle-orm';
+import { and, desc, eq, gte, inArray } from 'drizzle-orm';
 import { db, schema } from '@/db';
 import { generate } from '@/lib/llm/manager';
 import { dbProviderStore } from '@/lib/llm/store';
@@ -497,6 +497,18 @@ const webReadTool: ToolDef<{ url?: string; ref?: string }> = {
   },
 };
 
+const teamNotes: ToolDef<{ days?: number }> = {
+  name: 'team.notes', agents: 'all',
+  description: 'Read what team members reported in chat recently (quick captures: partner news, activities, expenses awaiting approval, task updates, notes) — the latest real-world information from the team.',
+  example: { days: 7 }, schema: z.object({ days: z.number().int().min(1).max(60).optional() }),
+  run: async (i) => {
+    const since = new Date(Date.now() - (i.days ?? 7) * 864e5);
+    const rows = (await db.select().from(schema.captures).where(gte(schema.captures.createdAt, since)).orderBy(desc(schema.captures.id)).limit(60)).filter((c) => !['undone', 'chat', 'ignored'].includes(c.status));
+    const out = rows.map((c) => ({ ref: `CAP-${c.id}`, by: c.memberId, at: c.createdAt.toISOString().slice(0, 16), text: c.text.slice(0, 400), status: c.status, recorded: c.applied.map((a) => a.label) }));
+    return { output: { notes: out }, summary: `${out.length} team note(s) in the last ${i.days ?? 7} days` };
+  },
+};
+
 // ---------------------------------------------------------------- division records (read-only, deterministic)
 const opsRead: ToolDef<{ days?: number }> = {
   name: 'ops.read', agents: ['operations', 'coordinator'],
@@ -623,7 +635,7 @@ export const TOOLS: Record<string, ToolDef> = Object.fromEntries([
   channelSend, socialDraft, conversationDraft,
   knowledgeSearch, knowledgeRetrieve, knowledgeRules, knowledgeCompare, proposalRead, proposalReview, evidenceCoverage, evidenceList, taskList, taskCreate,
   projectReport, financeSummary, spreadsheetList, spreadsheetRead, spreadsheetAnalyze, spreadsheetCreate, spreadsheetVerify, spreadsheetSummarize, spreadsheetUpdate, spreadsheetImportPreview, spreadsheetImportCommit,
-  documentWrite, documentCreate, documentVerify, agentDelegate, notifyMember, researchSearch, opsRead, opsFollowups, techRead, webSearchTool, webReadTool,
+  documentWrite, documentCreate, documentVerify, agentDelegate, notifyMember, researchSearch, opsRead, opsFollowups, techRead, webSearchTool, webReadTool, teamNotes,
 ].map((t) => [t.name, t as ToolDef]));
 
 export function registerTool(t: ToolDef) { TOOLS[t.name] = t; }

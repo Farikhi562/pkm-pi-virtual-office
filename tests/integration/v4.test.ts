@@ -35,6 +35,12 @@ const server = http.createServer((req, res) => {
     const b = JSON.parse(body || '{}'); const sys: string = b.messages?.[0]?.content ?? ''; const user: string = b.messages?.[1]?.content ?? '';
     systems.push(sys);
     const reply = (content: string) => res.end(JSON.stringify({ message: { content }, prompt_eval_count: 10, eval_count: 10 }));
+    if (sys.includes('turn INFORMATION into structured records')) {
+      if (/cirebonan/i.test(user)) return reply('```json\n{"intent":"info","records":[{"type":"partner_update","partnerName":"Warung Cirebonan","summary":"Sudah bertemu pemilik Warung Cirebonan","status":"contacted"}],"reply":"Siap, dicatat!","confidence":0.9}\n```');
+      if (/kardus/i.test(user)) return reply('```json\n{"intent":"info","records":[{"type":"expense","amount":150000,"category":"materials","description":"Beli kardus"}],"confidence":0.9}\n```');
+      if (/makasih/i.test(user)) return reply('{"intent":"chat","records":[],"reply":"Sama-sama!"}');
+      return reply('{"intent":"info","records":[{"type":"note","topic":"umum","text":"' + user.slice(0, 40) + '"}]}');
+    }
     if (sys.includes('professional employee')) {
       const words = Array.from({ length: 140 }, (_, i) => `kata${i}`).join(' ');
       const web = /WEB-1/.test(user) ? '\n\nHarga rata-rata disebut di [WEB-1].\n\n## Sumber internet\n- [WEB-1] contoh' : '';
@@ -463,4 +469,51 @@ describe('Internet search, honesty and parallel work', () => {
     expect(Math.max(...v.map((x) => x[0])) < Math.min(...v.map((x) => x[1]))).toBe(true);   // all three overlapped
     for (const id of ids) expect((await M.ex.getExecution(id)).status).toBe('COMPLETED');
   }, 60000);
+});
+
+describe('Quick capture & autopilot', () => {
+  const cika = { id: 'chantika', fullName: 'Chantika', division: 'OPERATIONS', role: 'MEMBER' } as any;
+  it('"mitraku udah ketemu warung cirebonan" becomes a partner + interaction; /salah undoes it', async () => {
+    const C = await import('@/lib/capture/service');
+    expect(C.looksLikeRequest('mitraku udah ketemu warung cirebonan')).toBe(false);
+    expect(C.looksLikeRequest('buatkan laporan mitra')).toBe(true);
+    const r = await C.captureMessage(cika, 'telegram', 'mitraku udah ketemu warung cirebonan');
+    expect(r.capture.status).toBe('applied');
+    expect(r.reply).toMatch(/Warung Cirebonan/);
+    const [p] = await M.db.db.select().from(S().partners).where(M.drz.eq(S().partners.name, 'Warung Cirebonan'));
+    expect(p.status).toBe('contacted');
+    expect((await M.db.db.select().from(S().partnerInteractions).where(M.drz.eq(S().partnerInteractions.partnerId, p.id))).length).toBe(1);
+    // second message about the same partner reuses it
+    const r2 = await C.captureMessage(cika, 'telegram', 'Warung Cirebonan ok, ketemu lagi');
+    const all = await M.db.db.select().from(S().partners).where(M.drz.ilike(S().partners.name, '%cirebonan%'));
+    expect(all.length).toBe(1);
+    const u = await C.undoCapture({ id: 'chantika', role: 'MEMBER', division: 'OPERATIONS' } as any, r2.capture.id);
+    expect(u).toMatch(/dibatalkan/);
+  });
+  it('an expense never goes straight into the ledger: it becomes a finance approval', async () => {
+    const C = await import('@/lib/capture/service');
+    const before = (await M.db.db.select().from(S().transactions)).length;
+    const r = await C.captureMessage({ id: 'dian', fullName: 'Dian', division: 'FINANCE', role: 'MEMBER' } as any, 'app', 'tadi beli kardus 150rb');
+    expect(r.capture.status).toBe('needs_approval');
+    expect((await M.db.db.select().from(S().transactions)).length).toBe(before);
+    const ap = await M.db.db.select().from(S().approvals).where(M.drz.eq(S().approvals.actionType, 'add_expense'));
+    expect(ap.at(-1).payload.amount).toBe(150000);
+  });
+  it('a member without partner rights is forwarded, not written; small talk is not recorded', async () => {
+    const C = await import('@/lib/capture/service');
+    const r = await C.captureMessage({ id: 'fawwaz', fullName: 'Fawwaz', division: 'TECHNICAL', role: 'MEMBER' } as any, 'telegram', 'mitra baru warung cirebonan setuju');
+    expect(r.reply).toMatch(/diteruskan/);
+    const c = await C.captureMessage(cika, 'telegram', 'makasih ya');
+    expect(c.capture.status).toBe('chat');
+  });
+  it('autopilot: morning digest once per day, weekly briefing started on Monday', async () => {
+    const A = await import('@/lib/autopilot');
+    await A.saveAutopilot({ last: {} });
+    const mon = new Date('2026-12-21T00:30:00Z');   // Monday 07:30 WIB
+    const out = await A.autopilotTick(mon);
+    expect(out.join(' ')).toMatch(/digest: morning digest sent/);
+    expect(out.join(' ')).toMatch(/weekly: weekly briefing started as EXEC-/);
+    const again = await A.autopilotTick(mon);
+    expect(again.join(' ')).not.toMatch(/digest|weekly/);
+  });
 });

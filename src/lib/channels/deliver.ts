@@ -25,3 +25,28 @@ export async function deliverExecutionUpdate(ex: Execution, message: string, ful
     throw e;
   }
 }
+
+/**
+ * Proactive message to a team member (daily digest, background results). Always an in-app notification; also Telegram
+ * when the member linked it. WhatsApp is not used for proactive messages (Meta 24-hour window / possible cost).
+ * Idempotent per key.
+ */
+export async function tellMember(memberId: string, text: string, key: string, link?: string) {
+  const { notify } = await import('@/lib/audit');
+  const { linkOf } = await import('./hub');
+  await notify(memberId, text.slice(0, 480), link);
+  const l = await linkOf(memberId, 'telegram');
+  if (!l?.externalId) return 'app';
+  const conv = await upsertConversation('telegram', l.externalId, {}, memberId);
+  const msg = await recordMessage({ conversationId: conv.id, direction: 'out', body: text, status: 'sending', idempotencyKey: `tell:${key}`, attachments: [], author: 'agent:coordinator' });
+  if (!msg) return 'telegram (already sent)';
+  try {
+    const { telegramSend } = await import('./telegram');
+    const id = await telegramSend(l.externalId, text, []);
+    await db.update(schema.messages).set({ status: 'sent', externalId: id ? `telegramout:${id}` : null }).where(eq(schema.messages.id, msg.id));
+    return 'telegram';
+  } catch (e: any) {
+    await db.update(schema.messages).set({ status: 'failed', error: String(e.message).slice(0, 500) }).where(eq(schema.messages.id, msg.id));
+    return 'app (telegram failed)';
+  }
+}

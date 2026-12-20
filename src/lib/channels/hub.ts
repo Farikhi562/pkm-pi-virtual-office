@@ -97,7 +97,7 @@ export async function handleMemberText(member: typeof schema.members.$inferSelec
     const [, c, arg] = cmd;
     switch (c.toLowerCase()) {
       case 'start': case 'help':
-        return `Halo ${member.fullName.split(' ')[0]}! Kirim permintaan biasa (mis. "analisis progress proposal kita") dan AI akan mengerjakannya, lalu mengirim hasil & file ke sini.\n\nPerintah:\n/status — ringkasan proyek\n/tugas — tugas saya\n/exec N — status pekerjaan EXEC-N\n/jawab N teks — beri input yang diminta agen\n/batal N — batalkan EXEC-N\n/approval — persetujuan menunggu\n/setuju N · /tolak N — putuskan persetujuan\nKirim PDF/DOCX (tambahkan #panduan untuk panduan resmi) atau Excel/CSV untuk diproses.`;
+        return `Halo ${member.fullName.split(' ')[0]}! Kirim permintaan biasa (mis. "buatkan laporan progres proposal") dan AI akan mengerjakannya, lalu mengirim hasil & file ke sini.\nKirim juga kabar/info biasa (mis. "mitraku udah ketemu Warung Cirebonan" atau "tadi beli kardus 150rb") — otomatis dicatat ke database.\n\nPerintah:\n/catat teks — paksa catat info\n/salah N — batalkan catatan CAP-N\n/status — ringkasan proyek\n/tugas — tugas saya\n/exec N — status pekerjaan EXEC-N\n/jawab N teks — beri input yang diminta agen\n/batal N — batalkan EXEC-N\n/approval — persetujuan menunggu\n/setuju N · /tolak N — putuskan persetujuan\nKirim PDF/DOCX (tambahkan #panduan untuk panduan resmi) atau Excel/CSV untuk diproses.`;
       case 'status': {
         const { TOOLS } = await import('@/lib/exec/tools');
         const r = await TOOLS['project.report'].run({}, { executionId: 0, agentId: 'coordinator', requestedBy: member.id, stepKey: 'cmd', idempotencyKey: 'cmd', memory: {}, instruction: '' });
@@ -134,6 +134,16 @@ export async function handleMemberText(member: typeof schema.members.$inferSelec
         try { const r = await decideApproval(actor, Number(arg), ok); return `Persetujuan #${arg}: ${r.status}${r.resultNote ? ` — ${r.resultNote}` : ''}`; }
         catch (e: any) { return `Tidak bisa: ${e.message}`; }
       }
+      case 'catat': case 'note': {
+        if (arg.trim().length < 3) return 'Format: /catat <info>, mis. /catat mitra udah ketemu Warung Cirebonan';
+        const { captureMessage } = await import('@/lib/capture/service');
+        const r = await captureMessage(member, channel, arg.trim());
+        return r.reply || 'Tidak ada info yang bisa dicatat.';
+      }
+      case 'salah': case 'undo': {
+        const { undoCapture } = await import('@/lib/capture/service');
+        return undoCapture(actor, Number(String(arg).replace(/\D/g, '')));
+      }
       case 'link': return 'Akun ini sudah terhubung.';
       default: return 'Perintah tidak dikenal. Kirim /help.';
     }
@@ -142,10 +152,18 @@ export async function handleMemberText(member: typeof schema.members.$inferSelec
   if (pending[0] && /^(re:|jawab:)/i.test(t)) {
     await provideInput(pending[0].id, member.id, t.replace(/^(re:|jawab:)\s*/i, '')); return `Input diterima — ${execCode(pending[0].id)} dilanjutkan.`;
   }
-  const agentId = routeAgent(t, actor);
-  const { execution, duplicate } = await createExecution({ agentId, instruction: t, requestedBy: member.id, channel, channelRef: threadRef });
+  // Information ("mitraku udah ketemu warung cirebonan") is written to the database; requests go to an AI employee.
+  let prefix = ''; let instruction = t;
+  const { looksLikeRequest, captureMessage } = await import('@/lib/capture/service');
+  if (!looksLikeRequest(t)) {
+    const r = await captureMessage(member, channel, t);
+    if (!r.request) return r.reply;
+    prefix = r.reply ? `${r.reply}\n\n` : ''; instruction = r.request;
+  }
+  const agentId = routeAgent(instruction, actor);
+  const { execution, duplicate } = await createExecution({ agentId, instruction, requestedBy: member.id, channel, channelRef: threadRef });
   const [agent] = await db.select().from(schema.agents).where(eq(schema.agents.id, agentId));
-  return duplicate ? `Permintaan yang sama sudah berjalan sebagai ${execCode(execution.id)}.` : `Diterima ✅ ${agent.name} (${agent.role}) mengerjakan ${execCode(execution.id)}. Saya kirim hasil & file ke sini setelah selesai dan diverifikasi.${pending[0] ? `\n(Catatan: ${execCode(pending[0].id)} masih menunggu input — balas "jawab: …" atau /jawab ${pending[0].id} teks.)` : ''}`;
+  return prefix + (duplicate ? `Permintaan yang sama sudah berjalan sebagai ${execCode(execution.id)}.` : `Diterima ✅ ${agent.name} (${agent.role}) mengerjakan ${execCode(execution.id)}. Saya kirim hasil & file ke sini setelah selesai dan diverifikasi.${pending[0] ? `\n(Catatan: ${execCode(pending[0].id)} masih menunggu input — balas "jawab: …" atau /jawab ${pending[0].id} teks.)` : ''}`);
 }
 
 // ------------------------------------------------------------------ external contacts

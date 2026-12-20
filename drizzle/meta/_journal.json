@@ -29,6 +29,13 @@
       "when": 1797727936838,
       "tag": "0003_v4_hardening",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797747075400,
+      "tag": "0004_v42_capture",
+      "breakpoints": true
     }
   ]
 }

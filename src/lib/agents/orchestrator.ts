@@ -274,6 +274,13 @@ export async function housekeeping() {
     }
   }
   const queued = await db.select({ id: schema.agentJobs.id }).from(schema.agentJobs).where(eq(schema.agentJobs.status, 'QUEUED')).limit(1);
+  // Autopilot also runs on normal app traffic (at most every 10 minutes), in addition to the hourly cron.
+  const [lastAuto] = await db.select().from(schema.appSettings).where(eq(schema.appSettings.key, 'lastAutopilotTick'));
+  if (!lastAuto || now - Number(lastAuto.value) > 600_000) {
+    await db.insert(schema.appSettings).values({ key: 'lastAutopilotTick', value: now }).onConflictDoUpdate({ target: schema.appSettings.key, set: { value: now } });
+    const { autopilotTick } = await import('@/lib/autopilot');
+    void autopilotTick().catch((e) => console.error('[autopilot]', e));
+  }
   const { execHousekeeping } = await import('@/lib/exec/engine');
   const ex = await execHousekeeping();
   const { knowledgePending } = await import('@/lib/knowledge/service');

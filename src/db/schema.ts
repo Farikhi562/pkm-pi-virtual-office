@@ -582,3 +582,20 @@ export const messages = pgTable('messages', {
   error: text(),
   createdAt: now(),
 }, (t) => [index('messages_conv_idx').on(t.conversationId)]);
+
+// ---------------------------------------------------------------- 4.2 quick capture (information typed by members → records)
+export const captures = pgTable('captures', {
+  id: serial().primaryKey(),
+  memberId: text().notNull(),
+  source: text().notNull(),                       // telegram | whatsapp | app | command
+  text: text().notNull(),
+  status: text().notNull().default('pending'),    // pending | applied | needs_approval | request | chat | ignored | undone | failed
+  intent: text(),
+  extracted: jsonb().$type<any>(),
+  applied: jsonb().$type<{ table: string; id: number; created: boolean; prev?: any; label: string }[]>().notNull().default([]),
+  reply: text(),
+  error: text(),
+  attempts: integer().notNull().default(0),
+  createdAt: now(),
+  processedAt: timestamp({ withTimezone: true }),
+}, (t) => [index('captures_member_idx').on(t.memberId, t.createdAt), index('captures_status_idx').on(t.status)]);

@@ -271,3 +271,26 @@ export async function summarizeSheetAction(_: ActionState, fd: FormData) {
     return r.summary;
   });
 }
+
+// ---------------- Quick capture ----------------
+export async function captureAction(_: ActionState, fd: FormData) {
+  return run(async () => {
+    const me = await requireMember();
+    const text = String(fd.get('text') ?? '').trim();
+    if (text.length < 3) throw new UserError('Tulis infonya dulu.');
+    const { captureMessage, looksLikeRequest } = await import('@/lib/capture/service');
+    if (looksLikeRequest(text)) throw new UserError('Ini terdengar seperti permintaan kerja — kirim lewat Agent Execution Center. Di sini untuk mencatat info/kabar.');
+    const r = await captureMessage(me as any, 'app', text);
+    revalidatePath('/dashboard');
+    return r.reply.replace(/\n+/g, ' ');
+  });
+}
+export async function undoCaptureAction(_: ActionState, fd: FormData) {
+  return run(async () => {
+    const me = await requireMember();
+    const { undoCapture } = await import('@/lib/capture/service');
+    const r = await undoCapture(actorOf(me), Number(fd.get('id')));
+    revalidatePath('/dashboard');
+    return r.replace(/\n+/g, ' ');
+  });
+}

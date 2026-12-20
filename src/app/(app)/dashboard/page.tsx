@@ -3,16 +3,33 @@ import { dashboardData } from '@/lib/services/dashboard';
 import { Badge, Card, Empty, PageHeader, Progress, Stat } from '@/components/ui';
 import { LiveRefresh } from '@/components/LiveRefresh';
 import { fmtDate, fmtDateTime, rupiah, taskCode } from '@/lib/util';
+import { ActionForm, Submit } from '@/components/ActionForm';
+import { captureAction, undoCaptureAction } from '../actions3';
+import { recentCaptures } from '@/lib/capture/service';
+import { requireMember } from '@/lib/auth';
 
 export const dynamic = 'force-dynamic';
 export default async function Dashboard() {
-  const d = await dashboardData();
+  const [d, me] = await Promise.all([dashboardData(), requireMember()]);
+  const caps = await recentCaptures(me.role === 'ADMIN' ? undefined : me.id, 6);
   const fails = d.fin.checks.filter((c) => !c.ok);
   const name = (id: string | null) => d.members.find((m) => m.id === id)?.fullName.split(' ')[0] ?? '—';
   return (
     <div className="p-4 md:p-6">
       <LiveRefresh />
       <PageHeader title="Project dashboard" subtitle="Every figure on this page comes from the application database." />
+      <Card title="Catat cepat" className="mb-4">
+        <ActionForm action={captureAction} className="flex flex-col gap-2 sm:flex-row">
+          <textarea name="text" rows={2} className="input min-w-0 flex-1" placeholder='Tulis kabar apa saja, mis. "mitraku udah ketemu Warung Cirebonan, pemiliknya Bu Sari, lanjut Minggu depan" atau "tadi beli kardus 150rb"' />
+          <Submit>Catat</Submit>
+        </ActionForm>
+        <p className="mt-1 text-[11px] text-white/40">AI membaca kabarnya lalu mencatat ke data mitra, kegiatan, tugas, teknis, atau catatan. Pengeluaran menunggu persetujuan keuangan. Bisa juga lewat Telegram (kirim pesan biasa) atau /catat.</p>
+        {caps.length > 0 && <ul className="mt-3 space-y-1.5 text-xs">{caps.map((c) => <li key={c.id} className="flex items-start gap-2 rounded-lg bg-white/[0.03] p-2">
+          <Badge tone={c.status === 'applied' ? 'green' : c.status === 'needs_approval' ? 'amber' : c.status === 'pending' ? 'blue' : 'gray'}>{c.status}</Badge>
+          <div className="min-w-0 flex-1"><div className="text-white/80">CAP-{c.id} · {name(c.memberId)} · {c.text.slice(0, 120)}</div>{c.applied.length > 0 && <div className="text-white/45">{c.applied.map((a) => a.label).join(' · ')}</div>}</div>
+          {['applied', 'needs_approval'].includes(c.status) && (c.memberId === me.id || me.role === 'ADMIN') && <ActionForm action={undoCaptureAction}><input type="hidden" name="id" value={c.id} /><button className="text-rose-300">batal</button></ActionForm>}
+        </li>)}</ul>}
+      </Card>
       <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
         <Stat label="Overall progress" value={`${d.overall}%`} hint={<Progress value={d.overall} />} />
         <Stat label="Active tasks" value={d.counts.active} hint={`${d.counts.total} total`} />

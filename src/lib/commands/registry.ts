@@ -389,6 +389,17 @@ export const COMMANDS: CommandSpec[] = [
     const hits = await searchKnowledge(c.args.join(' '), { limit: 6 });
     return ok(hits.length ? `${hits.length} passage(s)` : 'No matching passage.', { table: { columns: ['Source', 'Section', 'Text'], rows: hits.map((h) => [h.cite, h.section.slice(0, 50), h.text.replace(/\s+/g, ' ').slice(0, 160)]) } });
   } },
+  { path: ['catat'], summary: 'Record information in the database from plain text (partner news, expenses, task done…)', usage: '/catat <info>', run: async (c) => {
+    const text = c.args.join(' ').trim();
+    if (text.length < 3) return { ok: false, text: 'Usage: /catat mitra udah ketemu Warung Cirebonan' };
+    const { captureMessage } = await import('@/lib/capture/service');
+    const r = await captureMessage(c.actor as any, 'command', text);
+    return ok(r.reply || 'Nothing to record.');
+  } },
+  { path: ['salah'], summary: 'Undo a capture (CAP-N) that was recorded wrongly', usage: '/salah <N>', run: async (c) => {
+    const { undoCapture } = await import('@/lib/capture/service');
+    return ok(await undoCapture(actorOf(c.actor), Number(String(c.args[0] ?? '').replace(/\D/g, ''))));
+  } },
   { path: ['web', 'search'], summary: 'Search the internet (free Tavily API, Wikipedia fallback) — results with links', usage: '/web search <words>', run: async (c) => {
     const q = c.args.join(' ').trim();
     if (q.length < 3) return { ok: false, text: 'Usage: /web search <words>' };
