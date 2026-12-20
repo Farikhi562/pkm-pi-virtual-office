@@ -20,11 +20,13 @@ import { diffRules, type Rule } from '@/lib/knowledge/extract';
 import { analyzeSheet, applyEdits, buildWorkbookEx, pivot, readWorkbook, toNumber, verifyWorkbook, type SheetSpec } from '@/lib/excel/workbook';
 import { addCharts, unsafeToEdit } from '@/lib/excel/charts';
 import { markdownToDocx, markdownToPdf } from './docx';
+import { documentQualityProblems, hasDocumentCreationInstructions, hasDocumentPlaceholders } from './documentQuality';
 import { MEDIA_TOOLS, resolveDraftMedia } from './mediaTools';
 
 export interface ToolCtx {
   executionId: number; agentId: string; requestedBy: string | null; stepKey: string; idempotencyKey: string;
   memory: Record<string, any>;                     // outputs of earlier steps, by step key
+  stepTypes?: Record<string, string>;              // producer tool name for each persisted step output
   instruction: string;
 }
 export interface ToolResult { output: any; summary: string; artifacts?: number[]; waitingInput?: string; approval?: { domain: string; summary: string; payload: any }; delegate?: { agentId: string; instruction: string } }
@@ -162,7 +164,7 @@ const evidenceCoverage: ToolDef<Record<string, never>> = {
   run: async () => {
     const c = await coverage();
     const rows = c.map((s) => ({ code: s.code, title: s.title, state: s.state, expected: s.expected, evidence: s.evidence.map((e: any) => ({ code: evCode(e.id), title: e.title, status: e.status, category: e.category })) }));
-    return { output: { sections: rows }, summary: `${rows.filter((r) => r.state === 'supported').length} supported, ${rows.filter((r) => r.state === 'pending').length} pending, ${rows.filter((r) => r.state === 'missing').length} missing` };
+    return { output: { scope: 'evidence linked to proposal sections in this application', interpretation: 'missing means no evidence is linked here; it does not establish that the corresponding activity did not occur', sections: rows }, summary: `${rows.filter((r) => r.state === 'supported').length} supported, ${rows.filter((r) => r.state === 'pending').length} pending, ${rows.filter((r) => r.state === 'missing').length} missing` };
   },
 };
 const evidenceList: ToolDef<{ status?: string; category?: string }> = {
@@ -185,7 +187,7 @@ const taskList: ToolDef<{ status?: string; owner?: string; division?: string }> 
     if (i.status) rows = rows.filter((t) => t.status === i.status);
     if (i.owner) rows = rows.filter((t) => t.ownerMemberId === i.owner);
     if (i.division) { const d = i.division.toUpperCase(); rows = rows.filter((t) => t.division === d); }
-    return { output: { tasks: rows.map((t) => ({ code: taskCode(t.id), title: t.title, owner: t.ownerMemberId, division: t.division, status: t.status, priority: t.priority, due: t.dueDate, blocker: t.blocker })) }, summary: `${rows.length} task(s)` };
+    return { output: { scope: 'tasks recorded in this application', tasks: rows.map((t) => ({ code: taskCode(t.id), title: t.title, owner: t.ownerMemberId, division: t.division, status: t.status, priority: t.priority, due: t.dueDate, blocker: t.blocker })) }, summary: `${rows.length} recorded task(s)` };
   },
 };
 const taskCreate: ToolDef<{ title: string; ownerMemberId?: string; division?: 'LEAD' | 'OPERATIONS' | 'FINANCE' | 'TECHNICAL'; dueDate?: string; priority?: 'low' | 'medium' | 'high' | 'critical'; description?: string }> = {
@@ -207,13 +209,26 @@ const projectReport: ToolDef<Record<string, never>> = {
   run: async () => {
     const s = await intelSnapshot();
     const sections = await listSections();
+    const evidenceRows = await coverage();
+    const since = new Date(Date.now() - 30 * 864e5);
+    const [captures, interactions, meetings, activities, technicalIssues, technicalDeployments] = await Promise.all([
+      db.select().from(schema.captures).where(gte(schema.captures.createdAt, since)),
+      db.select().from(schema.partnerInteractions), db.select().from(schema.meetings), db.select().from(schema.opsActivities),
+      db.select().from(schema.techIssues), db.select().from(schema.techDeployments),
+    ]);
     const out = {
       today: s.today, counts: s.counts,
-      progress: { done: s.tasks.filter((t) => t.status === 'done').length, total: s.tasks.length },
+      progress: { done: s.tasks.filter((t) => t.status === 'done').length, total: s.tasks.length, scope: 'recorded application tasks; this is not a field-activity count' },
       proposal: { final: sections.filter((x) => x.status === 'final').length, total: sections.length, empty: sections.filter((x) => !x.content.trim()).length },
       milestones: s.milestones.map((m) => ({ title: m.title, due: m.dueDate, risk: m.risk.level, open: m.risk.open, done: m.risk.done })),
       risks: s.top.slice(0, 10).map((r) => { const t = s.tasks.find((x) => x.id === r.taskId)!; return { code: taskCode(t.id), title: t.title, owner: t.ownerMemberId, level: r.level, reasons: r.reasons }; }),
       blocked: s.blocked.map((t: any) => ({ code: taskCode(t.id), title: t.title, blocker: t.blocker })),
+      recordedData: {
+        evidenceCoverage: { supported: evidenceRows.filter((r) => r.state === 'supported').length, pending: evidenceRows.filter((r) => r.state === 'pending').length, missing: evidenceRows.filter((r) => r.state === 'missing').length, scope: 'evidence linked to proposal sections in this app' },
+        programActivityRecords: { teamNotesLast30Days: captures.filter((c) => !['undone', 'chat', 'ignored'].includes(c.status)).length, partnerInteractions: interactions.filter((x) => x.date >= since.toISOString().slice(0, 10) && !x.isDraft).length, meetingsRecorded: meetings.length, operationsActivityRecords: activities.length },
+        applicationDevelopmentRecords: { technicalIssues: technicalIssues.length, deployments: technicalDeployments.length },
+        interpretation: 'These counts describe records available in this application. Missing or empty records mean information has not been recorded here; they do not prove that the team did not do the activity. Technical records describe application development, not PKM-PI field work with the partner.',
+      },
     };
     return { output: out, summary: `${out.progress.done}/${out.progress.total} tasks done · proposal ${out.proposal.final}/${out.proposal.total} final · ${out.risks.filter((r) => r.level === 'critical' || r.level === 'high').length} high/critical risk(s)` };
   },
@@ -396,11 +411,12 @@ const documentWrite: ToolDef<{ title: string; brief: string; use?: string[] }> =
     }
     if (!blocks.length) throw new Error('document.write needs at least one earlier step as a source.');
     const res = await generate({
-      system: `You are ${ctx.agentId}, a professional employee of a PKM-PI student team. ${NO_INVENT} Mark every statement that comes from a source with its citation in square brackets exactly as given (e.g. [KB-1 p.11 (hal. 8)], [TASK-003] or [WEB-2]). When you use web sources, end with a "Sumber internet" list: [WEB-n] title — URL. Separate clearly: "Persyaratan resmi (panduan)", "Kondisi proyek kita", "Rekomendasi (AI)". Never say the proposal is approved or will pass. ${lang()} Use Markdown headings (#, ##), bullet lists and tables (| a | b |) where helpful.`,
+      system: `You are ${ctx.agentId}, a professional employee of a PKM-PI student team. ${NO_INVENT} Mark every statement that comes from a source with its citation in square brackets exactly as given (e.g. [KB-1 p.11 (hal. 8)], [TASK-003] or [WEB-2]). When you use web sources, end with a "Sumber internet" list: [WEB-n] title — URL. Separate clearly: "Persyaratan resmi (panduan)", "Kondisi proyek kita", "Rekomendasi (AI)". Never say the proposal is approved or will pass. Distinguish records of application development from activities of the PKM-PI program with its partner. Empty evidence or team-note records mean information is not recorded in this application; never conclude that field activities did not happen from missing database records. Write the finished document content itself. Do not tell the reader to copy text into Word, create a Word file, or save the file manually; the application creates the physical document. ${lang()} Use Markdown headings (#, ##), bullet lists and tables (| a | b |) where helpful.`,
       prompt: `TASK FROM THE TEAM: ${ctx.instruction}\n\nDOCUMENT: ${i.title}\nWHAT TO WRITE: ${i.brief}\n\nSOURCES:\n${blocks.join('\n\n')}`,
       maxTokens: 2200,
     }, { store: dbProviderStore });
     const text = res.text.replace(/^```(?:markdown)?\s*|\s*```$/g, '');
+    if (hasDocumentCreationInstructions(text)) throw new Error('document.write returned instructions to create a Word file manually instead of final document content. Retry the writing step.');
     const check = validCites(text, allowedCites);
     const other = [...text.matchAll(/\[((?:TASK|EV|ART|WEB)-\d+)\]/g)].map((m) => m[1]).filter((c) => !allowedCites.has(c));
     const invalid = [...check.invalid, ...new Set(other)];
@@ -416,13 +432,15 @@ const documentCreate: ToolDef<{ fromStep: string; format?: 'docx' | 'md' | 'pdf'
   run: async (i, ctx) => {
     const src = ctx.memory[i.fromStep];
     if (!src?.markdown) throw new Error(`Step ${i.fromStep} has no document text.`);
+    if (hasDocumentCreationInstructions(src.markdown)) throw new Error('Cannot create a document from content that tells the user to make or save the Word file manually.');
+    if (hasDocumentPlaceholders(src.markdown)) throw new Error('Cannot create a final document while placeholders remain in the content.');
     const title = i.title ?? src.title;
     const footer = `\n\n---\nDibuat oleh agen ${ctx.agentId} (EXEC-${ctx.executionId}) pada ${todayISO()} dengan ${src.provider}/${src.model}. Status: draf — perlu ditinjau anggota tim.${src.citations?.invalid?.length ? ` Rujukan tidak valid yang harus diabaikan: ${src.citations.invalid.join(', ')}.` : ''}`;
     const md = `# ${title}\n\n${src.markdown.replace(/^#\s+.*\n/, '')}${footer}`;
     const fmt = i.format ?? 'docx';
     const bytes = fmt === 'docx' ? await markdownToDocx(md, title) : fmt === 'pdf' ? await markdownToPdf(md, title) : new TextEncoder().encode(md);
     const headings = [...md.matchAll(/^#{1,3}\s+(.+)$/gm)].map((m) => m[1].replace(/[*_`]/g, '').trim()).slice(0, 40);
-    const a = await saveArtifact(bytes, { title, fileName: `${slug(title)}.${fmt}`, source: 'generated', agentId: ctx.agentId, executionId: ctx.executionId, kind: fmt, meta: { fromStep: i.fromStep, invalidCitations: src.citations?.invalid ?? [], requiredHeadings: headings, words: md.split(/\s+/).length } });
+    const a = await saveArtifact(bytes, { title, fileName: `${slug(title)}.${fmt}`, source: 'generated', agentId: ctx.agentId, executionId: ctx.executionId, kind: fmt, meta: { fromStep: i.fromStep, expectedTitle: title, invalidCitations: src.citations?.invalid ?? [], requiredHeadings: headings, words: md.split(/\s+/).length } });
     return { output: { artifactId: a.id, code: artCode(a.id), format: fmt }, summary: `Saved ${artCode(a.id)} ${a.fileName}`, artifacts: [a.id] };
   },
 };
@@ -437,6 +455,7 @@ const documentVerify: ToolDef<{ artifactId?: number; fromStep?: string }> = {
     let text = ''; let headingsFound: string[] = []; let pages: number | undefined; const problems: string[] = [];
     try {
       if (a.kind === 'docx') {
+        if (bytes[0] !== 0x50 || bytes[1] !== 0x4b) throw new Error('DOCX is not a valid ZIP-based Word package');
         const mammoth = await import('mammoth');
         text = (await mammoth.extractRawText({ buffer: Buffer.from(bytes) })).value;
         const html = (await mammoth.convertToHtml({ buffer: Buffer.from(bytes) })).value;
@@ -448,19 +467,17 @@ const documentVerify: ToolDef<{ artifactId?: number; fromStep?: string }> = {
         const r = await extractText(await getDocumentProxy(new Uint8Array(bytes)), { mergePages: true });
         text = Array.isArray(r.text) ? r.text.join('\n') : r.text;
         if (!pages) problems.push('PDF has no pages');
-      } else { text = new TextDecoder().decode(bytes); headingsFound = [...text.matchAll(/^#{1,3}\s+(.+)$/gm)].map((m) => m[1].replace(/[*_`]/g, '').trim()); }
+      } else if (a.kind === 'md') { text = new TextDecoder().decode(bytes); headingsFound = [...text.matchAll(/^#{1,3}\s+(.+)$/gm)].map((m) => m[1].replace(/[*_`]/g, '').trim()); }
+      else problems.push(`unsupported document format: ${a.kind}`);
     } catch (e: any) { problems.push(`file does not open: ${e.message}`); }
     const words = text.split(/\s+/).filter(Boolean).length;
     const invalid: string[] = (a.meta as any)?.invalidCitations ?? [];
     const required: string[] = (a.meta as any)?.requiredHeadings ?? [];
-    const norm = (x: string) => x.toLowerCase().replace(/\s+/g, ' ').trim();
-    const hay = a.kind === 'pdf' ? norm(text) : '';
-    const missingHeadings = required.filter((h) => a.kind === 'pdf' ? !hay.includes(norm(h).slice(0, 40)) : !headingsFound.some((f) => norm(f) === norm(h)));
-    if (words < 80) problems.push(`only ${words} words`);
-    if (missingHeadings.length) problems.push(`missing heading(s): ${missingHeadings.slice(0, 5).join(' | ')}`);
+    if (['docx', 'pdf', 'md'].includes(a.kind)) problems.push(...documentQualityProblems({ text, format: a.kind as 'docx' | 'pdf' | 'md', title: (a.meta as any)?.expectedTitle ?? a.title, requiredHeadings: required, headingsFound }));
     if (invalid.length) problems.push(`${invalid.length} invalid citation(s): ${invalid.join(', ')}`);
     const ok = problems.length === 0;
-    const v = { ok, words, pages, headings: { required: required.length, found: required.length - missingHeadings.length }, problems };
+    const foundHeadings = required.filter((h) => a.kind === 'pdf' ? text.toLocaleLowerCase().includes(h.toLocaleLowerCase().slice(0, 40)) : headingsFound.some((f) => f.toLocaleLowerCase() === h.toLocaleLowerCase())).length;
+    const v = { ok, words, pages, headings: { required: required.length, found: foundHeadings }, readableCharacters: text.replace(/\s+/g, ' ').trim().length, problems };
     await db.update(schema.artifacts).set({ verified: ok, verification: v }).where(eq(schema.artifacts.id, a.id));
     return { output: v, summary: ok ? `${artCode(a.id)} verified (${words} words${pages ? `, ${pages} page(s)` : ''}, ${required.length} heading(s) present, opens correctly)` : `${artCode(a.id)} has problems: ${problems.join('; ')}` };
   },
@@ -506,7 +523,7 @@ const teamNotes: ToolDef<{ days?: number }> = {
     const since = new Date(Date.now() - (i.days ?? 7) * 864e5);
     const rows = (await db.select().from(schema.captures).where(gte(schema.captures.createdAt, since)).orderBy(desc(schema.captures.id)).limit(60)).filter((c) => !['undone', 'chat', 'ignored'].includes(c.status));
     const out = rows.map((c) => ({ ref: `CAP-${c.id}`, by: c.memberId, at: c.createdAt.toISOString().slice(0, 16), text: c.text.slice(0, 400), status: c.status, recorded: c.applied.map((a) => a.label) }));
-    return { output: { notes: out }, summary: `${out.length} team note(s) in the last ${i.days ?? 7} days` };
+    return { output: { scope: 'team captures recorded in this application', interpretation: 'zero notes means no recent captures are recorded here; it does not prove there were no real-world activities', notes: out }, summary: `${out.length} team note(s) recorded in the last ${i.days ?? 7} days` };
   },
 };
 
@@ -528,7 +545,7 @@ const opsRead: ToolDef<{ days?: number }> = {
       social: soc.filter((x) => x.status !== 'published').map((x) => ({ title: x.title, platform: x.platform, status: x.status, scheduledAt: x.scheduledAt })),
     };
     const overdue = out.partners.filter((p) => p.overdue).length;
-    return { output: out, summary: `${ps.length} partner(s) (${overdue} follow-up overdue), ${out.interactions.length} interaction(s) and ${out.meetings.length} meeting(s) in ${days} days, ${out.activities.length} activit(ies), ${out.social.length} unpublished content item(s)` };
+    return { output: { ...out, scope: 'Operations records entered in this application', interpretation: 'these records may be incomplete and do not prove that an unrecorded partner or field activity did not happen' }, summary: `${ps.length} partner(s) (${overdue} follow-up overdue), ${out.interactions.length} recorded interaction(s) and ${out.meetings.length} recorded meeting(s) in ${days} days, ${out.activities.length} activity record(s), ${out.social.length} unpublished content item(s)` };
   },
 };
 const opsFollowups: ToolDef<{ withinDays?: number }> = {
@@ -620,12 +637,19 @@ const socialDraft: ToolDef<{ title?: string; caption?: string; fromStep?: string
     .superRefine((v, c) => { if (!v.fromStep && !(v.title && v.caption)) c.addIssue({ code: 'custom', message: 'title and caption are required (or fromStep pointing at a social.compose step)' }); }),
   run: async (i, ctx) => {
     const comp = i.fromStep ? ctx.memory[i.fromStep] : null;
-    if (i.fromStep && !(comp?.title && comp?.caption)) throw new Error(`Step ${i.fromStep} has no title/caption to draft from.`);
+    const composeType = i.fromStep ? (ctx.stepTypes?.[i.fromStep] ?? comp?.type) : undefined;
+    if (i.fromStep && (composeType !== 'social.compose' || !(typeof comp?.title === 'string' && comp.title.trim() && typeof comp?.caption === 'string' && comp.caption.trim()))) throw new Error(`Step ${i.fromStep} is not a social.compose result with title/caption.`);
+    if (!i.fromStep && !(i.title?.trim() && i.caption?.trim())) throw new Error('social.draft needs title and caption, or a social.compose result.');
     const title = `${i.title ?? comp.title}${i.titleSuffix ?? ''}`.slice(0, 150); const caption = (i.caption ?? comp.caption) as string;
     // A date the team never gave is dropped (models tend to copy example dates).
     if (i.scheduledAt && !ctx.instruction.includes(i.scheduledAt) && !ctx.instruction.includes(i.scheduledAt.split('-').reverse().join('/'))) i = { ...i, scheduledAt: undefined };
     const mem = i.mediaFromStep ? ctx.memory[i.mediaFromStep] : null;
-    if (i.mediaFromStep && !(mem?.artifactIds?.length || mem?.artifactId)) throw new Error(`Step ${i.mediaFromStep} produced no media.`);
+    if (i.mediaFromStep) {
+      const actualType = ctx.stepTypes?.[i.mediaFromStep] ?? mem?.type;
+      const expectedType = i.format === 'reel' ? 'media.video' : i.format === 'carousel' ? 'media.carousel' : i.format === 'post' || i.format === 'story' ? 'media.image' : actualType;
+      if (actualType && expectedType && actualType !== expectedType) throw new Error(`Step ${i.mediaFromStep} produced ${actualType}; ${i.format ?? 'this draft'} needs ${expectedType}.`);
+      if (!(mem?.artifactIds?.length || mem?.artifactId)) throw new Error(`Step ${i.mediaFromStep} produced no media artifact.`);
+    }
     const ids: number[] = i.mediaArtifactIds ?? (i.mediaArtifactId ? [i.mediaArtifactId] : mem ? (mem.artifactIds ?? [mem.artifactId]) : []);
     const media = await resolveDraftMedia(i.format, ids);
     const by = `agent:${ctx.agentId}:${ctx.idempotencyKey}`;

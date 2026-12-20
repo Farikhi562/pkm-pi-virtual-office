@@ -29,6 +29,7 @@ delete process.env.VERCEL; delete process.env.CLOUDFLARE_API_TOKEN; delete proce
 const ACCOUNT = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 const TOKEN = 'cf-secret-token-ABC123XYZ';
 let composeMode: 'ok' | 'unsupported' = 'ok';
+let documentMode: 'final' | 'manual' = 'final';
 const systems: string[] = [];
 const server = http.createServer((req, res) => {
   let body = ''; req.on('data', (c) => (body += c));
@@ -48,6 +49,10 @@ const server = http.createServer((req, res) => {
         slides: [{ heading: 'Halo dari tim PKM-PI', body: 'Cerita singkat minggu ini' }, { heading: 'Kami bekerja dengan mitra', body: 'Komunikasi terus berjalan' }, { heading: 'Draf terus dirapikan' }, { heading: 'Ikuti terus perjalanan kami', body: 'Pantau akun kami' }],
         imagePrompt: 'deep blue gradient with soft overlapping circles',
       }));
+    }
+    if (sys.includes('professional employee of a PKM-PI student team')) {
+      if (documentMode === 'manual') return reply('Salin teks ini ke Word lalu simpan sebagai file DOCX sendiri.');
+      return reply('# Laporan\n\n## Kondisi\n\nInformasi yang belum tersedia dinyatakan secara terbuka.');
     }
     return reply('ok');
   });
@@ -209,6 +214,98 @@ describe('social.compose — fact guard', () => {
     const r = M.mt.scrubUnsupported(['Sudah 12 mitra', 'Sudah 13 mitra', 'Dibuka Menteri'], 'jumlah mitra: 12');
     expect(r.kept).toEqual(['Sudah 12 mitra']); expect(r.dropped.length).toBe(2);
   });
+});
+
+describe('typed Instagram workflow contracts', () => {
+  it('creates a poster from project data without requiring the caller to provide a caption', async () => {
+    const c = await compose();
+    const image = (await tool('media.image').run({ fromStep: 'compose', mode: 'template' }, ctx({ compose: c }))).output;
+    expect(c.caption).toBeTruthy();
+    expect(image.type).toBe('media.image');
+    const verified = await tool('media.verify').run({ fromStep: 'image' }, ctx({ image }));
+    expect(verified.output.ok).toBe(true);
+  });
+
+  it('saves an Instagram image draft with the compose caption and verified image artifact', async () => {
+    const c = await compose();
+    const image = (await tool('media.image').run({ fromStep: 'compose', mode: 'template' }, ctx({ compose: c }))).output;
+    await tool('media.verify').run({ fromStep: 'image' }, ctx({ image }));
+    const draft = await tool('social.draft').run({ fromStep: 'compose', mediaFromStep: 'image', format: 'post' }, ctx({ compose: c, image }));
+    const [row] = await M.db.db.select().from(S().socialContents).where(M.drz.eq(S().socialContents.id, draft.output.contentId));
+    expect(row.caption).toBe(c.caption);
+    expect(row.mediaArtifactId).toBe(image.artifactId);
+    expect(row.status).toBe('draft');
+    expect(row.publishedUrl).toBeNull();
+  });
+
+  it('preserves the verified Instagram video draft path', async () => {
+    const c = await compose();
+    const video = (await tool('media.video').run({ fromStep: 'compose', durationSec: 5 }, ctx({ compose: c }))).output;
+    await tool('media.verify').run({ fromStep: 'video' }, ctx({ video }));
+    const draft = await tool('social.draft').run({ fromStep: 'compose', mediaFromStep: 'video', format: 'reel' }, ctx({ compose: c, video }));
+    const [row] = await M.db.db.select().from(S().socialContents).where(M.drz.eq(S().socialContents.id, draft.output.contentId));
+    expect(row.caption).toBe(c.caption);
+    expect(row.mediaArtifactId).toBe(video.artifactId);
+    expect(row.format).toBe('reel');
+    expect(row.status).toBe('draft');
+  }, 60000);
+
+  it('repairs stale references by output type after project.report and team.notes are inserted before compose', () => {
+    const plan = M.ex.validateSteps('operations', [
+      { id: 'report', tool: 'project.report', input: {}, why: '' },
+      { id: 'notes', tool: 'team.notes', input: { days: 14 }, why: '' },
+      { id: 'compose', tool: 'social.compose', input: { brief: 'Instagram mingguan', use: ['report', 'notes'] }, why: '' },
+      { id: 'image', tool: 'media.image', input: { fromStep: 'notes', mode: 'template' }, why: '' },
+      { id: 'verify', tool: 'media.verify', input: { fromStep: 'image' }, why: '' },
+      { id: 'draft', tool: 'social.draft', input: { fromStep: 'notes', mediaFromStep: 'notes', format: 'post' }, why: '' },
+    ]);
+    expect(plan.map((step: any) => step.tool)).toEqual(['project.report', 'team.notes', 'social.compose', 'media.image', 'media.verify', 'social.draft']);
+    expect(plan[3].input.fromStep).toBe('compose');
+    expect(plan[5].input).toMatchObject({ fromStep: 'compose', mediaFromStep: 'image' });
+  });
+
+  it('uses the canvas fallback when the image provider fails inside the compose → image workflow', async () => {
+    cfMode = 'down';
+    try {
+      const c = await compose();
+      const image = (await tool('media.image').run({ fromStep: 'compose', mode: 'auto' }, ctx({ compose: c }))).output;
+      expect(image.type).toBe('media.image');
+      expect(image.usedAi).toBe(false);
+      expect(image.fallbackReason).toMatch(/network|timeout/i);
+      expect((await tool('media.verify').run({ fromStep: 'image' }, ctx({ image }))).output.ok).toBe(true);
+    } finally { cfMode = 'ok'; }
+  });
+
+  it('rejects social drafts when compose caption or media artifact output is missing', async () => {
+    const c = await compose();
+    await expect(tool('social.draft').run({ fromStep: 'compose' }, ctx({ compose: { ...c, caption: undefined } }))).rejects.toThrow(/social.compose result with title\/caption/);
+    await expect(tool('social.draft').run({ fromStep: 'compose', mediaFromStep: 'image', format: 'post' }, ctx({ compose: c, image: { type: 'media.image' } }))).rejects.toThrow(/no media artifact/);
+  });
+});
+
+describe('document final content and DOCX verification', () => {
+  it('document.write rejects model output that tells the reader to create a Word file manually', async () => {
+    documentMode = 'manual';
+    try {
+      systems.length = 0;
+      await expect(tool('document.write').run({ title: 'Laporan', brief: 'Tulis laporan final', use: ['source'] }, ctx({ source: { project: 'Perkembangan tercatat' } }))).rejects.toThrow(/final document content/);
+      expect(systems[0]).toMatch(/Do not tell the reader to copy text into Word/);
+    } finally { documentMode = 'final'; }
+  });
+
+  it('creates a physical DOCX, verifies its extracted content, and rejects instructions to make Word manually', async () => {
+    const markdown = `## Kondisi Proyek\n\nTim mencatat perkembangan pekerjaan berdasarkan sumber yang tersedia. Informasi yang belum tersedia dinyatakan secara terbuka dan tidak digunakan untuk menyimpulkan bahwa kegiatan lapangan tidak dilakukan. Laporan ini membedakan kegiatan pengembangan aplikasi dari kegiatan program PKM-PI bersama mitra. Catatan yang tersedia menjadi dasar untuk menjelaskan capaian, hambatan, risiko, tindak lanjut, dan tanggung jawab setiap anggota tim. Angka, tanggal, dan nama hanya digunakan ketika tercantum pada sumber yang diperiksa. Setiap rekomendasi ditulis sebagai usulan dan bukan sebagai fakta yang sudah terjadi.\n\n## Tindak Lanjut\n\nTim meninjau kembali catatan, melengkapi informasi yang belum tersedia, dan memeriksa hasil pekerjaan sebelum mengambil keputusan berikutnya.`;
+    const created = await tool('document.create').run({ fromStep: 'write', format: 'docx' }, ctx({ write: { title: 'Laporan Progres', markdown, provider: 'test', model: 'test-model' } }));
+    const artifact = await art(created.output.artifactId);
+    const bytes = await M.files.readArtifactBytes(artifact);
+    expect(bytes[0]).toBe(0x50); expect(bytes[1]).toBe(0x4b);
+    const verified = await tool('document.verify').run({ fromStep: 'created' }, ctx({ created: created.output }));
+    expect(verified.output.ok).toBe(true);
+    expect(verified.output.headings.found).toBeGreaterThanOrEqual(2);
+
+    const bad = { title: 'Laporan Progres', markdown: `${markdown}\n\nSalin teks ini ke Word lalu simpan file DOCX sendiri.`, provider: 'test', model: 'test-model' };
+    await expect(tool('document.create').run({ fromStep: 'write', format: 'docx' }, ctx({ write: bad }))).rejects.toThrow(/manually/);
+  }, 60000);
 });
 
 describe('media.carousel and media.video', () => {

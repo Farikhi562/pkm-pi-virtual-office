@@ -18,6 +18,7 @@ import { createApproval } from '@/lib/services/core';
 import { artCode } from '@/lib/files';
 import { activeGuideline, kbCode } from '@/lib/knowledge/service';
 import { TOOLS, canUseTool, toolsFor, type ToolCtx } from './tools';
+import { validatePlanReferences } from './planValidation';
 import { classifyError, MAX_ATTEMPTS, RETRYABLE, toolTimeout, withTimeout } from './errors';
 import { idemScope } from './idem';
 import { appUrl } from '@/lib/runtime';
@@ -45,15 +46,15 @@ export async function createExecution(input: { agentId: string; instruction: str
   if (instruction.length < 5) throw new Error('The instruction is empty.');
   const [agent] = await db.select().from(schema.agents).where(eq(schema.agents.id, input.agentId));
   if (!agent) throw new Error(`Unknown agent "${input.agentId}".`);
+  const checkedPlan = input.plan ? validatePlanSteps(input.agentId, input.plan.steps) : null;
+  if (checkedPlan?.errors.length) throw new Error(`Invalid execution plan: ${checkedPlan.errors.join('; ')}`);
+  const plan = input.plan && checkedPlan ? { ...input.plan, steps: checkedPlan.steps } : undefined;
   const dup = await db.select().from(schema.executions).where(and(eq(schema.executions.agentId, input.agentId), eq(schema.executions.instruction, instruction), inArray(schema.executions.status, RUNNABLE), input.parentId ? eq(schema.executions.parentId, input.parentId) : isNull(schema.executions.parentId)));
   if (dup.length) return { execution: dup[0], duplicate: true };
   const [ex] = await db.insert(schema.executions).values({ agentId: input.agentId, instruction, requestedBy: input.requestedBy, channel: input.channel ?? 'app', channelRef: input.channelRef ?? null, parentId: input.parentId ?? null, workflowId: input.workflowId ?? null }).returning();
-  if (input.plan) {
-    // Predefined workflow: fixed plan, validated against the tool allowlist like any other plan.
-    const bad = input.plan.steps.filter((s) => !canUseTool(input.agentId, s.tool));
-    if (bad.length) throw new Error(`Workflow uses tools not allowed for ${input.agentId}: ${bad.map((s) => s.tool).join(', ')}`);
-    await db.insert(schema.executionSteps).values(input.plan.steps.map((s, k) => ({ executionId: ex.id, idx: k, stepKey: s.id, tool: s.tool, input: s.input, summary: s.why, idempotencyKey: `exec:${ex.id}:r1:${s.id}` })));
-    await patch(ex.id, { plan: { goal: input.plan.goal, source: 'workflow', steps: input.plan.steps }, status: 'EXECUTING', memory: { _round: 1 }, cursor: 0 });
+  if (plan) {
+    await db.insert(schema.executionSteps).values(plan.steps.map((s, k) => ({ executionId: ex.id, idx: k, stepKey: s.id, tool: s.tool, input: s.input, summary: s.why, idempotencyKey: `exec:${ex.id}:r1:${s.id}` })));
+    await patch(ex.id, { plan: { goal: plan.goal, source: 'workflow', steps: plan.steps }, status: 'EXECUTING', memory: { _round: 1 }, cursor: 0 });
   }
   await event(ex, 'queued', `received from ${input.requestedBy ?? (input.parentId ? execCode(input.parentId) : 'system')} via ${ex.channel}: ${instruction.slice(0, 120)}`);
   await logActivity(input.requestedBy ? 'member' : 'agent', input.requestedBy ?? 'coordinator', 'exec.create', `${execCode(ex.id)} → ${agent.name}: ${instruction.slice(0, 160)}`);
@@ -213,35 +214,48 @@ async function makePlan(ex: Execution): Promise<{ goal: string; source: 'ai' | '
   const catalog = tools.map((t) => `- ${t.name}: ${t.description} Example input: ${JSON.stringify(t.example)}`).join('\n');
   try {
     const res = await generate({
-      system: `You are the planner of the AI employee "${ex.agentId}" in a PKM-PI student team. Turn the request into a short executable plan using ONLY these tools. Do not answer the request yourself. Never invent data; when an essential input is missing (e.g. no file uploaded, unclear target), return "missing" with one clear question instead of steps. Steps run in order; a step can use earlier outputs via "fromStep"/"use". Always finish with verification steps for files you create. Max ${MAX_STEPS} steps.\n\nTOOLS:\n${catalog}`,
+      system: `You are the planner of the AI employee "${ex.agentId}" in a PKM-PI student team. Turn the request into a short executable plan using ONLY these tools. Do not answer the request yourself. Never invent data; when an essential input is missing (e.g. no file uploaded, unclear target), return "missing" with one clear question instead of steps. Steps run in order; references must point to earlier step IDs and the producer must return the required output type. For every media.image, media.carousel, or media.video step, include an earlier social.compose and set fromStep to that step's ID. For social.draft, set fromStep to social.compose and mediaFromStep to a compatible image/carousel/video output; include media.verify for attached media first. Do not infer IDs from the step's position. Give every step a unique descriptive ID. Always finish with verification steps for files you create. Max ${MAX_STEPS} steps.\n\nTOOLS:\n${catalog}`,
       prompt: `REQUEST: ${ex.instruction}\n${inputs.length ? `ADDITIONAL INPUT FROM THE TEAM: ${inputs.map((x) => x.text).join(' | ')}\n` : ''}${done.length ? `ALREADY DONE (do not repeat): ${done.map((d) => `${d.stepKey} ${d.tool}: ${d.summary}`).join(' | ')}\n` : ''}CONTEXT: (team.notes has the latest facts members reported in chat) active guideline: ${guide ? `${kbCode(guide.id)} "${guide.title}"` : 'NONE uploaded'}; files: ${files.map((f) => `${artCode(f.id)} ${f.fileName} (${f.kind}, ${f.source})`).join(', ') || 'none'}.\n${pb ? `RECOMMENDED PLAN (adapt if needed): ${JSON.stringify(pb.steps)}\n` : ''}\nReturn ONLY JSON:\n\`\`\`json\n{"goal":"...","steps":[{"id":"s1","tool":"tool.name","input":{},"why":"..."}],"missing":null}\n\`\`\``,
       maxTokens: 1400, honesty: false,
     }, { store: dbProviderStore });
     const j = parseJson(res.text);
     if (j?.missing && (!Array.isArray(j.steps) || !j.steps.length)) return { missing: String(j.missing).slice(0, 600) };
-    const steps = validateSteps(ex.agentId, j?.steps);
-    if (steps.length) return { goal: String(j.goal ?? pb?.goal ?? 'Task').slice(0, 200), source: 'ai', steps };
+    if (Array.isArray(j?.steps) && j.steps.length) {
+      const checked = validatePlanSteps(ex.agentId, j.steps);
+      if (checked.errors.length) return { missing: `Plan preflight failed before running tools: ${checked.errors.slice(0, 5).join('; ')}`.slice(0, 600) };
+      if (checked.steps.length) return { goal: String(j.goal ?? pb?.goal ?? 'Task').slice(0, 200), source: 'ai', steps: checked.steps };
+    }
   } catch (e) {
     if (e instanceof NoProviderAvailableError && !pb) throw e;
   }
-  if (pb) return { ...pb, source: 'playbook', steps: validateSteps(ex.agentId, pb.steps) };
+  if (pb) {
+    const checked = validatePlanSteps(ex.agentId, pb.steps);
+    if (checked.errors.length) return { missing: `Saved workflow failed preflight: ${checked.errors.slice(0, 5).join('; ')}`.slice(0, 600) };
+    return { ...pb, source: 'playbook', steps: checked.steps };
+  }
   return { missing: 'I could not turn this request into executable steps with my tools. Please describe the deliverable you need (e.g. "a Word report of …" or "an Excel sheet with …").' };
 }
 
 export function validateSteps(agentId: string, raw: any): PlanStep[] {
-  if (!Array.isArray(raw)) return [];
-  const out: PlanStep[] = []; const ids = new Set<string>();
-  for (const s of raw.slice(0, MAX_STEPS)) {
-    const tool = String(s?.tool ?? '');
-    if (!canUseTool(agentId, tool)) continue;
-    const parsed = TOOLS[tool].schema.safeParse(s.input ?? {});
-    if (!parsed.success) continue;
-    let id = String(s.id ?? `s${out.length + 1}`).replace(/[^\w]/g, '').slice(0, 8) || `s${out.length + 1}`;
-    if (ids.has(id)) id = `s${out.length + 1}x`;
-    ids.add(id);
-    out.push({ id, tool, input: parsed.data, why: String(s.why ?? '').slice(0, 200) });
+  const checked = validatePlanSteps(agentId, raw);
+  return checked.errors.length ? [] : checked.steps;
+}
+
+export function validatePlanSteps(agentId: string, raw: any): { steps: PlanStep[]; errors: string[] } {
+  if (!Array.isArray(raw)) return { steps: [], errors: ['steps must be an array'] };
+  const steps: PlanStep[] = [];
+  const errors: string[] = [];
+  for (const [index, candidate] of raw.slice(0, MAX_STEPS).entries()) {
+    const tool = String(candidate?.tool ?? '');
+    if (!canUseTool(agentId, tool)) { errors.push(`step ${index + 1} uses unknown or disallowed tool "${tool}"`); continue; }
+    const parsed = TOOLS[tool].schema.safeParse(candidate.input ?? {});
+    if (!parsed.success) { errors.push(`step ${index + 1} ${tool} has invalid input: ${parsed.error.issues.slice(0, 3).map((issue) => `${issue.path.join('.')}: ${issue.message}`).join('; ')}`); continue; }
+    const id = String(candidate.id ?? `s${index + 1}`).replace(/[^\w-]/g, '').slice(0, 32) || `s${index + 1}`;
+    steps.push({ id, tool, input: parsed.data, why: String(candidate.why ?? '').slice(0, 200) });
   }
-  return out;
+  if (raw.length > MAX_STEPS) errors.push(`plan exceeds the ${MAX_STEPS}-step limit`);
+  const refs = validatePlanReferences(steps);
+  return { steps: refs.steps.map((step) => ({ ...step, why: step.why ?? '' })), errors: [...new Set([...errors, ...refs.errors])] };
 }
 function parseJson(text: string): any | null {
   const m = /```json\s*([\s\S]*?)```/i.exec(text) ?? /(\{[\s\S]*\})/.exec(text);
@@ -290,6 +304,30 @@ export async function runSlice(id: number, budgetMs = 200_000) {
       await event(ex, 'planned', `${p.source === 'ai' ? 'AI' : 'playbook'} plan with ${p.steps.length} step(s): ${p.steps.map((s) => s.tool).join(' → ')}`);
       ex = await getExecution(ex.id);
     }
+    // Re-check persisted plans before the first side effect, including older or resumed executions.
+    if (ex.plan && ['EXECUTING', 'QUEUED'].includes(ex.status)) {
+      const checked = validatePlanSteps(ex.agentId, ex.plan.steps);
+      if (checked.errors.length) {
+        const message = `Plan validation failed before tools ran: ${checked.errors.slice(0, 5).join('; ')}`.slice(0, 900);
+        await patch(ex.id, { status: 'FAILED', finishedAt: new Date(), error: message });
+        await event(ex, 'plan_invalid', message);
+        await setAgentStatus(agent.id, 'BLOCKED', `${execCode(ex.id)}: plan needs correction`, null);
+        await tellRequester(ex, `${agent.name} stopped ${execCode(ex.id)} before running tools because the execution plan has invalid step references.`);
+        return;
+      }
+      const byId = new Map(checked.steps.map((step) => [step.id, step]));
+      for (const step of await db.select().from(schema.executionSteps).where(eq(schema.executionSteps.executionId, ex.id))) {
+        const normalized = byId.get(step.stepKey);
+        if (step.status === 'pending' && normalized && JSON.stringify(step.input) !== JSON.stringify(normalized.input)) {
+          await db.update(schema.executionSteps).set({ input: normalized.input }).where(eq(schema.executionSteps.id, step.id));
+        }
+      }
+      if (JSON.stringify(ex.plan.steps) !== JSON.stringify(checked.steps)) {
+        await patch(ex.id, { plan: { ...ex.plan, steps: checked.steps } });
+        ex = await getExecution(ex.id);
+      }
+    }
+
     // ---- executing
     if (ex.status === 'EXECUTING' || ex.status === 'QUEUED') {
       for (;;) {
@@ -312,7 +350,7 @@ export async function runSlice(id: number, budgetMs = 200_000) {
         await db.update(schema.executionSteps).set({ status: 'running', startedAt: new Date() }).where(eq(schema.executionSteps.id, next.id));
         await setAgentStatus(agent.id, /^(knowledge|research|spreadsheet\.(read|analyze))/.test(next.tool) ? 'RESEARCHING' : 'WORKING', `${execCode(ex.id)} · step ${next.idx + 1}/${total} ${next.tool}`, null);
         await event(ex, 'step', `step ${next.idx + 1}/${total} ${next.tool} started`);
-        const ctx: ToolCtx = { executionId: ex.id, agentId: ex.agentId, requestedBy: ex.requestedBy, stepKey: next.stepKey, idempotencyKey: next.idempotencyKey, memory: ex.memory, instruction: [ex.instruction, ...(ex.memory._inputs ?? []).map((x: any) => `Tambahan dari ${x.by}: ${x.text}`)].join('\n') };
+        const ctx: ToolCtx = { executionId: ex.id, agentId: ex.agentId, requestedBy: ex.requestedBy, stepKey: next.stepKey, idempotencyKey: next.idempotencyKey, memory: ex.memory, stepTypes: Object.fromEntries(steps.map((step) => [step.stepKey, step.tool])), instruction: [ex.instruction, ...(ex.memory._inputs ?? []).map((x: any) => `Tambahan dari ${x.by}: ${x.text}`)].join('\n') };
         try {
           if (!tool || !canUseTool(ex.agentId, next.tool)) throw new Error(`Tool ${next.tool} is not allowed for ${ex.agentId}.`);
           const input = tool.schema.parse(resolveRefs(next.input, ex.memory));

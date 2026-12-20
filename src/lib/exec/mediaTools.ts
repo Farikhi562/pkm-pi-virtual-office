@@ -44,10 +44,11 @@ async function brandName() {
   const [p] = await db.select().from(schema.project).limit(1);
   return (p?.name || 'PKM-PI').slice(0, 40);
 }
-const composeOf = (ctx: { memory: Record<string, any> }, key?: string) => {
+const composeOf = (ctx: { memory: Record<string, any>; stepTypes?: Record<string, string> }, key?: string) => {
   const c = key ? ctx.memory[key] : undefined;
-  if (!c?.title || !c?.slides) throw new Error(`Step ${key ?? '(none)'} is not a social.compose result.`);
-  return c as { title: string; caption: string; headline: string; points: string[]; slides: { heading: string; body?: string }[]; imagePrompt: string };
+  const sourceType = key ? (ctx.stepTypes?.[key] ?? c?.type) : undefined;
+  if (sourceType !== 'social.compose' || !c?.title || !c?.caption || !c?.headline || !Array.isArray(c?.points) || !Array.isArray(c?.slides)) throw new Error(`Step ${key ?? '(none)'} is not a social.compose result.`);
+  return c as { type: 'social.compose'; title: string; caption: string; headline: string; points: string[]; slides: { heading: string; body?: string }[]; imagePrompt: string };
 };
 
 // ---------------------------------------------------------------- social.compose
@@ -86,7 +87,7 @@ const socialCompose: ToolDef<{ brief: string; use?: string[]; slides?: number }>
     const head = scrubUnsupported([v.headline, v.title], allowed); dropped.push(...head.dropped);
     const caption = cap.kept.join('\n').trim();
     if (caption.length < 5 || pts.kept.length < 1 || sl.length < 2 || !head.kept.length) throw new Error(`After removing unsupported facts (${dropped.slice(0, 3).join(' | ')}) too little content remained. Add project data and retry.`);
-    const out = { title: (head.kept[1] ?? head.kept[0]).slice(0, 150), caption, headline: head.kept[0].slice(0, 90), points: pts.kept, slides: sl, imagePrompt: v.imagePrompt, removedUnsupported: dropped, provider: res.provider, model: res.model };
+    const out = { type: 'social.compose' as const, title: (head.kept[1] ?? head.kept[0]).slice(0, 150), caption, headline: head.kept[0].slice(0, 90), points: pts.kept, slides: sl, imagePrompt: v.imagePrompt, removedUnsupported: dropped, provider: res.provider, model: res.model };
     return { output: out, summary: `Content "${out.title}" written (${caption.length} caption chars, ${sl.length} slides)${dropped.length ? ` — ${dropped.length} unsupported line(s) removed` : ''} with ${res.provider}/${res.model}` };
   },
 };
@@ -112,7 +113,7 @@ const imageSchema = z.object({
 const mediaImage: ToolDef<z.infer<typeof imageSchema>> = {
   name: 'media.image', agents: ['operations', 'coordinator'],
   description: 'Make an Instagram feed image (JPEG 1080x1350 or 1080x1080) in the team brand: headline + bullet points + team name. mode "auto" (default) paints an AI background with the free Cloudflare service and falls back to the plain canvas template if the service is unavailable; "template" never uses AI. Use fromStep pointing at a social.compose step, or give title/points yourself. Returns artifactId.',
-  example: { fromStep: 's3', size: '1080x1350', mode: 'auto' }, schema: imageSchema,
+  example: { fromStep: 'compose', size: '1080x1350', mode: 'auto' }, schema: imageSchema,
   run: async (i, ctx) => {
     const c = i.fromStep ? composeOf(ctx, i.fromStep) : null;
     const title = i.title ?? c?.headline; if (!title) throw new Error('media.image needs a title or fromStep.');
@@ -122,7 +123,7 @@ const mediaImage: ToolDef<z.infer<typeof imageSchema>> = {
     const bytes = withJpegComment(jpeg, marker(bg.usedAi));
     const a = await saveArtifact(bytes, { title: `Gambar IG: ${title}`.slice(0, 190), fileName: `ig_${slugify(title)}_${size}.jpg`, source: 'generated', agentId: ctx.agentId, executionId: ctx.executionId, kind: 'jpg', maxBytes: 8 * 1024 * 1024,
       meta: { aiGenerated: true, aiParts: bg.usedAi ? 'text+background' : 'text', imageModel: bg.model, size, mode, fallbackReason: bg.fallbackReason } });
-    return { output: { artifactId: a.id, size, usedAi: bg.usedAi, fallbackReason: bg.fallbackReason }, artifacts: [a.id], summary: `${artCode(a.id)} image ${size} ${bg.usedAi ? 'with AI background' : `from canvas template${bg.fallbackReason ? ` (AI unavailable: ${bg.fallbackReason})` : ''}`}` };
+    return { output: { type: 'media.image', artifactId: a.id, size, usedAi: bg.usedAi, fallbackReason: bg.fallbackReason }, artifacts: [a.id], summary: `${artCode(a.id)} image ${size} ${bg.usedAi ? 'with AI background' : `from canvas template${bg.fallbackReason ? ` (AI unavailable: ${bg.fallbackReason})` : ''}`}` };
   },
 };
 
@@ -131,7 +132,7 @@ const carouselSchema = z.object({ fromStep: z.string(), size: z.enum(['1080x1350
 const mediaCarousel: ToolDef<z.infer<typeof carouselSchema>> = {
   name: 'media.carousel', agents: ['operations', 'coordinator'],
   description: 'Make a carousel (2–6 JPEG images) from the slides of a social.compose step. One AI background (if available) is shared by all slides. Returns artifactIds.',
-  example: { fromStep: 's3', size: '1080x1350' }, schema: carouselSchema,
+  example: { fromStep: 'compose', size: '1080x1350' }, schema: carouselSchema,
   run: async (i, ctx) => {
     const c = composeOf(ctx, i.fromStep); const size: SizeKey = i.size ?? '1080x1350'; const brand = await brandName();
     const bg = await background(i.mode ?? 'auto', c.imagePrompt);
@@ -143,7 +144,7 @@ const mediaCarousel: ToolDef<z.infer<typeof carouselSchema>> = {
         meta: { aiGenerated: true, aiParts: bg.usedAi ? 'text+background' : 'text', imageModel: bg.model, size, carouselIndex: k + 1, carouselOf: c.slides.length } });
       ids.push(a.id);
     }
-    return { output: { artifactIds: ids, artifactId: ids[0], size, usedAi: bg.usedAi, fallbackReason: bg.fallbackReason }, artifacts: ids, summary: `Carousel of ${ids.length} images (${ids.map(artCode).join(', ')}) ${bg.usedAi ? 'with AI background' : 'from canvas template'}` };
+    return { output: { type: 'media.carousel', artifactIds: ids, artifactId: ids[0], size, usedAi: bg.usedAi, fallbackReason: bg.fallbackReason }, artifacts: ids, summary: `Carousel of ${ids.length} images (${ids.map(artCode).join(', ')}) ${bg.usedAi ? 'with AI background' : 'from canvas template'}` };
   },
 };
 
@@ -152,7 +153,7 @@ const videoSchema = z.object({ fromStep: z.string(), durationSec: z.number().min
 const mediaVideo: ToolDef<z.infer<typeof videoSchema>> = {
   name: 'media.video', agents: ['operations', 'coordinator'],
   description: 'Make a Reels video (MP4 H.264 1080x1920, 5–30 s, cross-fade transitions) from the slides of a social.compose step. Rendered on the server with ffmpeg — no external video service. Default mode is "template" (no AI image quota used); "auto" adds one AI background. Returns artifactId.',
-  example: { fromStep: 's3', durationSec: 15 }, schema: videoSchema,
+  example: { fromStep: 'compose', durationSec: 15 }, schema: videoSchema,
   run: async (i, ctx) => {
     const c = composeOf(ctx, i.fromStep); const dur = i.durationSec ?? 15; const brand = await brandName();
     const slides = c.slides.slice(0, Math.max(2, Math.min(c.slides.length, Math.floor(dur / 2.2))));
@@ -165,7 +166,7 @@ const mediaVideo: ToolDef<z.infer<typeof videoSchema>> = {
     const mp4 = await buildReel({ slides: frames, durationSec: dur, comment: marker(bg.usedAi), title: c.title });
     const a = await saveArtifact(mp4, { title: `Reel IG: ${c.title}`.slice(0, 190), fileName: `ig_reel_${slugify(c.title)}.mp4`, source: 'generated', agentId: ctx.agentId, executionId: ctx.executionId, kind: 'mp4', maxBytes: videoMaxBytes() + 300_000,
       meta: { aiGenerated: true, aiParts: bg.usedAi ? 'text+background' : 'text', imageModel: bg.model, durationSec: dur, slides: slides.length, size: REEL_SIZE } });
-    return { output: { artifactId: a.id, durationSec: dur, slides: slides.length, usedAi: bg.usedAi, fallbackReason: bg.fallbackReason }, artifacts: [a.id], summary: `${artCode(a.id)} reel ${dur}s, ${slides.length} slides, ${(mp4.byteLength / 1e6).toFixed(2)} MB` };
+    return { output: { type: 'media.video', artifactId: a.id, durationSec: dur, slides: slides.length, usedAi: bg.usedAi, fallbackReason: bg.fallbackReason }, artifacts: [a.id], summary: `${artCode(a.id)} reel ${dur}s, ${slides.length} slides, ${(mp4.byteLength / 1e6).toFixed(2)} MB` };
   },
 };
 
