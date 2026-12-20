@@ -9,6 +9,12 @@ import { socialMediaAction } from '../actions3';
 import { fmtDate } from '@/lib/util';
 
 export const dynamic = 'force-dynamic';
+const AGENT_NAME: Record<string, string> = { coordinator: 'Lumi', product: 'Nara', operations: 'Raka', finance: 'Sena', technical: 'Bima' };
+function creator(by: string | null) {
+  const m = /^agent:(\w+):exec:(\d+):/.exec(by ?? '');
+  if (m) return `AI draft · ${AGENT_NAME[m[1]] ?? m[1]} · EXEC-${m[2].padStart(3, '0')} — check before use`;
+  return by?.replace(/^member:/, '') ?? '';
+}
 export default async function SocialPage({ searchParams }: { searchParams: Promise<{ month?: string }> }) {
   const me = await requireMember();
   const items = await listSocial();
@@ -44,7 +50,7 @@ export default async function SocialPage({ searchParams }: { searchParams: Promi
         </Card> : <Card><p className="text-sm text-white/50">Social content is managed by Operations.</p></Card>}
         <Card title="Content pipeline" className="xl:col-span-2">
           {items.length ? <div className="overflow-x-auto"><table className="tbl"><thead><tr><th>#</th><th>Title</th><th>Platform</th><th>Date</th><th>Status</th><th>Caption</th><th>Change status</th></tr></thead>
-            <tbody>{items.map((c) => <tr key={c.id}><td>{c.id}</td><td>{c.title}<div className="text-xs text-white/40">{c.createdBy}</div></td><td>{c.platform}/{c.format}</td><td>{fmtDate(c.scheduledAt)}</td><td><Badge>{c.status}</Badge>{c.publishedUrl && <a className="ml-1 text-xs text-sky-300" href={c.publishedUrl} target="_blank" rel="noreferrer">link</a>}</td>
+            <tbody>{items.map((c) => <tr key={c.id}><td>{c.id}</td><td>{c.title}<div className="text-xs text-white/40">{creator(c.createdBy)}</div></td><td>{c.platform}/{c.format}</td><td>{fmtDate(c.scheduledAt)}</td><td><Badge>{c.status}</Badge>{c.publishedUrl && <a className="ml-1 text-xs text-sky-300" href={c.publishedUrl} target="_blank" rel="noreferrer">link</a>}</td>
               <td className="max-w-[280px] whitespace-pre-wrap text-xs text-white/65">{c.caption}</td>
               <td>{w && <ActionForm action={socialStatusAction} resetOnSuccess={false} className="flex flex-col gap-1"><input type="hidden" name="id" value={c.id} />
                 <select className="input py-1 text-xs" name="status" defaultValue={c.status}>{SOCIAL_STATUSES.filter((s) => approve || !['approved', 'published'].includes(s)).map((s) => <option key={s}>{s}</option>)}</select>

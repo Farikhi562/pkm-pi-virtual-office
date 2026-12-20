@@ -190,7 +190,7 @@ const taskList: ToolDef<{ status?: string; owner?: string; division?: string }> 
 const taskCreate: ToolDef<{ title: string; ownerMemberId?: string; division?: 'LEAD' | 'OPERATIONS' | 'FINANCE' | 'TECHNICAL'; dueDate?: string; priority?: 'low' | 'medium' | 'high' | 'critical'; description?: string }> = {
   name: 'task.create', agents: ['product', 'operations', 'technical', 'coordinator', 'finance'],
   description: 'Create an internal project task (follow-up). Allowed without approval because it only adds a to-do.',
-  example: { title: 'Lengkapi bukti wawancara mitra untuk BAB 1.2', ownerMemberId: 'chantika', division: 'OPERATIONS', dueDate: '2027-01-10', priority: 'high' },
+  example: { title: 'Lengkapi bukti wawancara mitra untuk BAB 1.2', ownerMemberId: 'chantika', division: 'OPERATIONS', priority: 'high' },
   schema: z.object({ title: z.string().min(3).max(200), ownerMemberId: z.string().optional(), division: z.enum(['LEAD', 'OPERATIONS', 'FINANCE', 'TECHNICAL']).optional(), dueDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(), priority: z.enum(['low', 'medium', 'high', 'critical']).optional(), description: z.string().max(2000).optional() }),
   run: async (i, ctx) => {
     // Idempotent: the same step never creates the task twice after a resume.
@@ -470,7 +470,7 @@ const webRefsIn = (mem: Record<string, any>) => Object.values(mem).flatMap((o: a
 const webSearchTool: ToolDef<{ query: string; max?: number }> = {
   name: 'web.search', agents: 'all',
   description: 'Search the INTERNET (Tavily search API, free; falls back to Wikipedia). Returns titles, links and snippets numbered WEB-1, WEB-2… to cite as [WEB-1]. Use for current facts, prices, news, regulations or anything not in the knowledge base. The official PKM-PI guideline still has priority.',
-  example: { query: 'harga bahan baku kemasan kertas UMKM 2026' }, schema: z.object({ query: z.string().min(3).max(400), max: z.number().int().min(1).max(8).optional() }),
+  example: { query: 'harga bahan baku kemasan kertas UMKM' }, schema: z.object({ query: z.string().min(3).max(400), max: z.number().int().min(1).max(8).optional() }),
   run: async (i, ctx) => {
     const { webSearch } = await import('@/lib/web/search');
     const start = webRefsIn(ctx.memory).length;
@@ -601,10 +601,12 @@ const channelSend: ToolDef<{ memberId: string; text: string; filesFromSteps?: st
 };
 const socialDraft: ToolDef<{ title: string; caption: string; format?: 'post' | 'reel' | 'story' | 'carousel'; scheduledAt?: string }> = {
   name: 'social.draft', agents: ['operations', 'coordinator'],
-  description: 'Save an Instagram content draft (caption, format, date) in the Social Media module. Never publishes — publishing needs a person and approval.',
-  example: { title: 'Pengenalan Program', caption: 'Halo! ... #pkm #pkm2026 #pkmpendanaan2026', format: 'post', scheduledAt: '2027-05-23' },
+  description: 'Save an Instagram content draft (caption, format, optional date) in the Social Media module. Never publishes — publishing needs a person and approval. Write the caption only from the project data and the request: do not add years, competition stages (e.g. PIMNAS), ministry names, numbers or claims that are not in the data. Set scheduledAt ONLY if the team gave that date.',
+  example: { title: 'Kenalan dengan tim', caption: 'Halo! Kami tim PKM-PI … (isi dari data proyek) #PKMPI', format: 'post' },
   schema: z.object({ title: z.string().min(3).max(150), caption: z.string().min(5).max(2200), format: z.enum(['post', 'reel', 'story', 'carousel']).optional(), scheduledAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional() }),
   run: async (i, ctx) => {
+    // A date the team never gave is dropped (models tend to copy example dates).
+    if (i.scheduledAt && !ctx.instruction.includes(i.scheduledAt) && !ctx.instruction.includes(i.scheduledAt.split('-').reverse().join('/'))) i = { ...i, scheduledAt: undefined };
     const [dup] = await db.select().from(schema.socialContents).where(and(eq(schema.socialContents.title, i.title), eq(schema.socialContents.createdBy, `agent:${ctx.agentId}:${ctx.idempotencyKey}`)));
     const row = dup ?? (await db.insert(schema.socialContents).values({ title: i.title, platform: 'instagram', format: i.format ?? 'post', caption: i.caption, status: 'draft', scheduledAt: i.scheduledAt ?? null, createdBy: `agent:${ctx.agentId}:${ctx.idempotencyKey}` }).returning())[0];
     return { output: { contentId: row.id }, summary: `Instagram draft #${row.id} "${i.title}" saved for review` };
